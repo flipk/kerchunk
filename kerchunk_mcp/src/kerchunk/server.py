@@ -12,23 +12,24 @@ them as MCP tools:
 MCP stdio event loop, and guarantees ordered resource teardown on exit.
 """
 
+from __future__ import annotations
+
 import logging
+import os
 import re
+import signal
 import sys
-from fastmcp import FastMCP
-from .client import InferenceClient
-from .config import Config
-from .db import DocVectorStore, VectorStore
-from .research import CodeResearcher, DocResearcher, extract_doc_tokens
-from .telemetry import (
-    MetricsRegistry,
-    TimingContext,
-    format_debug_spans,
-    format_perf_log,
-    format_timing_footer,
-    span,
-)
-from .watcher import RepoIndexer
+import threading
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from fastmcp import FastMCP
+    from .client import InferenceClient
+    from .config import Config
+    from .db import DocVectorStore, VectorStore
+    from .telemetry import TimingContext
+    from .watcher import RepoIndexer
 
 log = logging.getLogger("kerchunk.server")
 
@@ -37,6 +38,21 @@ def create_server(
     cfg: Config | None = None,
 ) -> tuple[FastMCP, VectorStore, DocVectorStore, InferenceClient, RepoIndexer]:
     """Instantiate all kerchunk components and register MCP tools on a `FastMCP` server."""
+    from fastmcp import FastMCP
+    from .client import InferenceClient
+    from .config import Config
+    from .db import DocVectorStore, VectorStore
+    from .research import CodeResearcher, DocResearcher, extract_doc_tokens
+    from .telemetry import (
+        MetricsRegistry,
+        TimingContext,
+        format_debug_spans,
+        format_perf_log,
+        format_timing_footer,
+        span,
+    )
+    from .watcher import RepoIndexer
+
     cfg = cfg or Config.from_env()
     metrics = MetricsRegistry()
     store = VectorStore(cfg.db_path)
@@ -291,30 +307,101 @@ def create_server(
     return mcp, store, doc_store, client, indexer
 
 
-def main() -> None:
-    """CLI entry point: configure logging, launch background indexing, and serve MCP over stdio."""
-    cfg = Config.from_env()
+def _early_log_file() -> Path | None:
+    """Resolve `.kerchunk/kerchunk.log` before heavy imports if file logging is enabled."""
+    if os.getenv("KERCHUNK_LOG_FILE", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
+    env_root = os.getenv("KERCHUNK_ROOT_DIR", "").strip()
+    root = (Path(env_root) if env_root else Path.cwd()).resolve()
+    db_dir = root / ".kerchunk"
+    try:
+        db_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    return db_dir / "kerchunk.log"
+
+
+def _configure_logging(log_file: Path | None) -> None:
+    """Configure logging and Python warnings to target stderr and optional log file only."""
     # Log to stderr (never stdout) because MCP stdio transport owns stdout for JSON-RPC frames.
     handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
-    if cfg.log_file is not None:
-        handlers.append(logging.FileHandler(cfg.log_file, encoding="utf-8"))
+    if log_file is not None:
+        handlers.append(logging.FileHandler(log_file, encoding="utf-8"))
     logging.basicConfig(
         level=logging.INFO,
         handlers=handlers,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        force=True,
     )
-    log.info("Starting kerchunk server for %s", cfg.root_dir)
-    mcp, store, doc_store, client, indexer = create_server(cfg)
-    indexer.start()
+    logging.captureWarnings(True)
+
+
+def _install_exception_hooks() -> None:
+    """Route uncaught main-thread and worker-thread exceptions into the logger."""
+    def _sys_excepthook(exc_type, exc_value, exc_tb) -> None:  # type: ignore[no-untyped-def]
+        if issubclass(exc_type, (KeyboardInterrupt, SystemExit)):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        log.critical("Uncaught exception", exc_info=(exc_type, exc_value, exc_tb))
+        logging.shutdown()
+        sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+    def _threading_excepthook(args: threading.ExceptHookArgs) -> None:
+        log.error(
+            "Uncaught exception in thread %s",
+            args.thread.name if args.thread else "<unknown>",
+            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+        )
+
+    sys.excepthook = _sys_excepthook
+    threading.excepthook = _threading_excepthook
+
+
+def main() -> None:
+    """CLI entry point: configure logging, launch background indexing, and serve MCP over stdio."""
+    # Redirect sys.stdout to sys.stderr during startup/imports so stray prints or
+    # third-party library banners can never corrupt the MCP JSON-RPC stream.
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+
+    _configure_logging(_early_log_file())
+    _install_exception_hooks()
+
+    def _handle_sigterm(signum: int, _frame: object) -> None:
+        log.info("Received signal %d; shutting down cleanly", signum)
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, _handle_sigterm)
+
     try:
-        mcp.run()
+        from .config import Config
+
+        cfg = Config.from_env()
+        # Re-apply logging in case Config.from_env() created `.kerchunk/` or resolved a different path.
+        _configure_logging(cfg.log_file)
+        log.info("Starting kerchunk server for %s", cfg.root_dir)
+        mcp, store, doc_store, client, indexer = create_server(cfg)
+        indexer.start()
+        try:
+            sys.stdout = real_stdout
+            mcp.run()
+        finally:
+            sys.stdout = sys.stderr
+            # Stop background indexer threads first so no in-flight work touches the
+            # HTTP client or DuckDB connections while they are being closed.
+            indexer.stop()
+            client.close()
+            store.close()
+            doc_store.close()
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except BaseException:
+        log.critical("Fatal error in kerchunk server", exc_info=True)
+        raise
     finally:
-        # Stop background indexer threads first so no in-flight work touches the
-        # HTTP client or DuckDB connections while they are being closed.
-        indexer.stop()
-        client.close()
-        store.close()
-        doc_store.close()
+        log.info("Exiting kerchunk server")
+        sys.stdout = real_stdout
+        logging.shutdown()
 
 
 if __name__ == "__main__":

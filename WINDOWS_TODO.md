@@ -23,9 +23,16 @@ This document tracks the code changes, packaging/documentation updates, and desi
 - **Normalize CRLF in Markdown chunking** (`kerchunk_mcp/src/kerchunk/doc_chunker.py:78-99`):
   - Decide whether to normalize `\r\n` to `\n` before prepending LF breadcrumb headers so chunks don't contain mixed line endings.
 
+### Process Lifecycle & Signals
+- **Verify Windows shutdown behavior (`stdin` EOF vs. signals)** (`kerchunk_mcp/src/kerchunk/server.py`, `opencode_mcp_process_management.md:59,108,154-156`):
+  - On Windows, `SIGTERM` is not delivered as a catchable POSIX signal (calling `TerminateProcess` bypasses Python `finally:` blocks), so clean teardown under OpenCode relies on `stdin` `EOF`.
+  - Optionally register `signal.SIGBREAK` (when present via `hasattr(signal, "SIGBREAK")`) alongside `signal.SIGTERM` for console break handling.
+
 ### Tests
 - **Make `ca_bundle` path assertion OS-agnostic** (`kerchunk_pdf2md/tests/test_config.py:61`):
   - `Path("/etc/ssl/certs/corp-root-ca.pem").expanduser()` resolves to `\etc\ssl\certs\corp-root-ca.pem` on Windows. Compare against `str(Path("/etc/ssl/certs/corp-root-ca.pem"))` or use a `tmp_path`-based path.
+- **Adapt `test_sigterm_clean_shutdown` for Windows** (`kerchunk_mcp/tests/test_server_lifecycle.py`):
+  - `proc.send_signal(signal.SIGTERM)` terminates the process abruptly on Windows (`TerminateProcess`). Skip the `SIGTERM` test on `sys.platform == "win32"` (or test `stdin.close()` EOF / `CTRL_BREAK_EVENT` instead).
 
 ---
 
@@ -35,7 +42,7 @@ This document tracks the code changes, packaging/documentation updates, and desi
   - Add Windows (PowerShell) equivalents for both Stage 1 (online wheel download) and Stage 2 (offline install using `py -m venv venv` and `.\venv\Scripts\pip.exe`).
   - Document enforcing `--only-binary=:all:` during Stage 1 on Windows so an sdist (`.tar.gz`) does not silently slip into `wheels/` and fail on an airgapped machine without MSVC Build Tools.
 - **`sample_opencode_json.txt`**:
-  - Document the Windows executable path (`"./venv/Scripts/kerchunk.exe"` instead of `"./venv/bin/kerchunk"`).
+  - Document the Windows executable path (`"./venv/Scripts/kerchunk.exe"` instead of `"./venv/bin/kerchunk"`), and note the `opencode_mcp_process_management.md:154-156` caveat: pip's `kerchunk.exe` launcher spawns `python.exe` as a child process (via a Windows Job Object), so if OpenCode ever leaves orphaned `python.exe` processes on Windows, invoke `["./venv/Scripts/python.exe", "-m", "kerchunk.server"]` directly instead.
   - Document how to handle `SSL_CERT_FILE` on Windows (since `/etc/ssl/certs/ca-certificates.crt` does not exist on Windows).
 - **`docs/command.sh`**:
   - Provide a PowerShell equivalent (e.g. `docs/command.ps1`) or document the Windows invocation (`..\venv\Scripts\pdf2md.exe`).

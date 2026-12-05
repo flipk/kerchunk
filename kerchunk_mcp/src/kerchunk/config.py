@@ -113,7 +113,8 @@ class Config:
     @classmethod
     def from_env(cls, cwd: Path | None = None) -> "Config":
         """Build a Config from environment variables and prepare `.kerchunk/` storage."""
-        root = (cwd or Path.cwd()).resolve()
+        env_root = os.getenv("KERCHUNK_ROOT_DIR", "").strip()
+        root = (cwd or (Path(env_root) if env_root else Path.cwd())).resolve()
         db_dir = root / ".kerchunk"
         db_dir.mkdir(parents=True, exist_ok=True)
         _ensure_git_exclude(root)
