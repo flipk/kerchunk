@@ -1,0 +1,12 @@
+duckdb
+fastmcp
+httpx
+markdown-it-py
+pathspec
+pdfplumber
+pillow
+pymupdf
+setuptools
+tree-sitter
+tree-sitter-language-pack
+watchdog

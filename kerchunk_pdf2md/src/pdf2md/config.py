@@ -1,0 +1,209 @@
+"""Configuration resolution for pdf2md.
+
+Precedence (highest to lowest):
+  1. CLI flags
+  2. Environment variables (PDF2MD_*)
+  3. Selected profile in pdf2md.toml
+  4. Built-in defaults
+"""
+
+from __future__ import annotations
+
+import os
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Mapping
+
+
+class ConfigError(ValueError):
+    """Raised when configuration is invalid or cannot be resolved."""
+
+
+DEFAULTS: dict[str, Any] = {
+    "profile": "home",
+    "base_url": "http://localhost:11434/v1",
+    "model": "qwen3.8:27b",
+    "api_key": "ollama",
+    "workers": 1,
+    "timeout_sec": 240.0,
+    "max_image_dim": 1600,
+    "unload_after_ollama": True,
+    "verify_ssl": True,
+    "ca_bundle": None,
+}
+
+DEFAULT_CONFIG_LOCATIONS = (
+    Path("pdf2md.toml"),
+    Path.home() / ".config" / "pdf2md" / "config.toml",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class VLMConfig:
+    """Resolved runtime configuration for the Vision LLM client."""
+
+    profile: str
+    base_url: str
+    model: str
+    api_key: str
+    workers: int
+    timeout_sec: float
+    max_image_dim: int
+    unload_after_ollama: bool
+    verify_ssl: bool
+    ca_bundle: str | None = None
+    config_path: Path | None = None
+
+
+def _parse_bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    raise ConfigError(f"Invalid boolean value for {name}: {value!r}")
+
+
+def _parse_int(value: Any, name: str, *, minimum: int = 1) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"Invalid integer value for {name}: {value!r}") from exc
+    if parsed < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {parsed}")
+    return parsed
+
+
+def _parse_float(value: Any, name: str, *, minimum: float = 1.0) -> float:
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"Invalid numeric value for {name}: {value!r}") from exc
+    if parsed < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {parsed}")
+    return parsed
+
+
+def _discover_config_path(explicit_path: str | Path | None) -> Path | None:
+    if explicit_path is not None:
+        path = Path(explicit_path).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"Config file not found: {path}")
+        return path
+
+    for candidate in DEFAULT_CONFIG_LOCATIONS:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"Failed to read config file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"Config file {path} must contain a TOML table")
+    return data
+
+
+def _resolve_api_key_indirection(raw_key: str, env: Mapping[str, str]) -> str:
+    if raw_key.startswith("env:"):
+        var_name = raw_key[4:].strip()
+        if not var_name:
+            raise ConfigError("Invalid api_key indirection 'env:' without variable name")
+        resolved = env.get(var_name)
+        if not resolved:
+            raise ConfigError(
+                f"Environment variable {var_name!r} referenced by api_key={raw_key!r} is not set"
+            )
+        return resolved
+    return raw_key
+
+
+def load_config(
+    *,
+    config_path: str | Path | None = None,
+    profile: str | None = None,
+    cli_overrides: Mapping[str, Any] | None = None,
+    env: Mapping[str, str] | None = None,
+) -> VLMConfig:
+    """Resolve configuration from CLI overrides, environment variables, TOML profile, and defaults."""
+    environ = os.environ if env is None else env
+    cli = dict(cli_overrides or {})
+
+    resolved_config_path = _discover_config_path(config_path)
+    toml_data: dict[str, Any] = _load_toml(resolved_config_path) if resolved_config_path else {}
+
+    profiles_table = toml_data.get("profiles", {})
+    if profiles_table and not isinstance(profiles_table, dict):
+        raise ConfigError("'profiles' in config file must be a TOML table")
+
+    explicit_profile = profile or environ.get("PDF2MD_PROFILE")
+    selected_profile = explicit_profile or toml_data.get("default_profile") or DEFAULTS["profile"]
+
+    profile_values: dict[str, Any] = {}
+    if profiles_table:
+        if selected_profile in profiles_table:
+            raw_profile = profiles_table[selected_profile]
+            if not isinstance(raw_profile, dict):
+                raise ConfigError(f"Profile {selected_profile!r} must be a TOML table")
+            profile_values = dict(raw_profile)
+        elif explicit_profile is not None or resolved_config_path is not None:
+            available = ", ".join(sorted(profiles_table.keys())) or "(none)"
+            raise ConfigError(
+                f"Profile {selected_profile!r} not found in {resolved_config_path}. "
+                f"Available profiles: {available}"
+            )
+
+    def pick(key: str, env_var: str | None = None) -> Any:
+        if key in cli and cli[key] is not None:
+            return cli[key]
+        if env_var and env_var in environ and environ[env_var] != "":
+            return environ[env_var]
+        if key in profile_values and profile_values[key] is not None:
+            return profile_values[key]
+        return DEFAULTS[key]
+
+    base_url = str(pick("base_url", "PDF2MD_BASE_URL")).strip().rstrip("/")
+    if not base_url:
+        raise ConfigError("base_url must not be empty")
+
+    model = str(pick("model", "PDF2MD_MODEL")).strip()
+    if not model:
+        raise ConfigError("model must not be empty")
+
+    raw_api_key = str(pick("api_key", "PDF2MD_API_KEY"))
+    api_key = _resolve_api_key_indirection(raw_api_key, environ)
+
+    workers = _parse_int(pick("workers", "PDF2MD_WORKERS"), "workers", minimum=1)
+    timeout_sec = _parse_float(pick("timeout_sec", "PDF2MD_TIMEOUT_SEC"), "timeout_sec", minimum=1.0)
+    max_image_dim = _parse_int(
+        pick("max_image_dim", "PDF2MD_MAX_IMAGE_DIM"), "max_image_dim", minimum=64
+    )
+    unload_after_ollama = _parse_bool(
+        pick("unload_after_ollama", "PDF2MD_UNLOAD_AFTER_OLLAMA"), "unload_after_ollama"
+    )
+    verify_ssl = _parse_bool(pick("verify_ssl", "PDF2MD_VERIFY_SSL"), "verify_ssl")
+
+    ca_bundle_raw = pick("ca_bundle", "PDF2MD_CA_BUNDLE")
+    ca_bundle = str(Path(ca_bundle_raw).expanduser()) if ca_bundle_raw else None
+
+    return VLMConfig(
+        profile=selected_profile,
+        base_url=base_url,
+        model=model,
+        api_key=api_key,
+        workers=workers,
+        timeout_sec=timeout_sec,
+        max_image_dim=max_image_dim,
+        unload_after_ollama=unload_after_ollama,
+        verify_ssl=verify_ssl,
+        ca_bundle=ca_bundle,
+        config_path=resolved_config_path,
+    )

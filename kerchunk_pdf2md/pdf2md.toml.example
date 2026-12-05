@@ -1,0 +1,24 @@
+default_profile = "home"
+
+[profiles.home]
+base_url = "http://localhost:11434/v1"
+#model = "qwen3.8:27b"
+#model = "qwen3-vl:4b"
+model = "qwen3-vl:8b"
+api_key = "ollama"
+workers = 1
+timeout_sec = 240
+max_image_dim = 1600
+unload_after_ollama = true    # Frees RTX 4090 VRAM after Phase 2 via Ollama keep_alive=0
+verify_ssl = true
+
+[profiles.work]
+base_url = "https://llm.internal.corp/v1"
+model = "nemotron-3-550B"
+api_key = "env:WORK_LLM_API_KEY"
+workers = 8
+timeout_sec = 180
+max_image_dim = 2048
+unload_after_ollama = false
+verify_ssl = true
+# ca_bundle = "/etc/ssl/certs/corp-root-ca.pem"

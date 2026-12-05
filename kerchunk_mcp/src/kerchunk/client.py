@@ -1,0 +1,91 @@
+"""HTTP client for OpenAI-compatible embedding, reranking, and chat endpoints.
+
+`InferenceClient` wraps a shared `httpx.Client` connection pool and exposes the
+three model operations used by kerchunk:
+- `embed()`: converts text chunks or queries into dense float vectors.
+- `rerank()`: optionally re-scores candidate chunks with a cross-encoder model,
+  degrading gracefully to `None` on errors so search never fails.
+- `chat()`: calls `/chat/completions` for multi-hop research planning and synthesis.
+"""
+
+import logging
+import httpx
+from .config import Config
+
+log = logging.getLogger("kerchunk.client")
+
+
+class InferenceClient:
+    def __init__(self, cfg: Config) -> None:
+        self.cfg = cfg
+        # Reuse a single pooled HTTP client across calls; 120s accommodates local
+        # inference servers that may cold-load models on the first request.
+        self._http = httpx.Client(timeout=120.0)
+
+    def embed(self, texts: list[str]) -> list[list[float]]:
+        """Return one embedding vector per input string, preserving input order."""
+        if not texts:
+            return []
+        resp = self._http.post(
+            f"{self.cfg.embed_url}/embeddings",
+            headers={"Authorization": f"Bearer {self.cfg.embed_api_key}"},
+            json={"model": self.cfg.embed_model, "input": texts},
+        )
+        resp.raise_for_status()
+        # The OpenAI embeddings spec does not guarantee response items are returned
+        # in input order, so sort by `index` to keep positional alignment with `texts`.
+        data = sorted(resp.json()["data"], key=lambda item: item["index"])
+        return [item["embedding"] for item in data]
+
+    def rerank(self, query: str, documents: list[str], top_n: int) -> list[tuple[int, float]] | None:
+        """Call `/rerank` if configured; returns `[(doc_index, score), ...]` or `None` on fallback."""
+        if not self.cfg.rerank_model or not documents:
+            return None
+        try:
+            resp = self._http.post(
+                f"{self.cfg.rerank_url}/rerank",
+                headers={"Authorization": f"Bearer {self.cfg.rerank_api_key}"},
+                json={
+                    "model": self.cfg.rerank_model,
+                    "query": query,
+                    "documents": documents,
+                    "top_n": top_n,
+                },
+                timeout=30.0,
+            )
+            resp.raise_for_status()
+            results = resp.json().get("results", [])
+            return [(int(r["index"]), float(r["relevance_score"])) for r in results]
+        except Exception as exc:
+            # Treat reranker failures as non-fatal so callers fall back to hybrid DB scores.
+            log.warning("Rerank request to %s/rerank failed: %s", self.cfg.rerank_url, exc)
+            return None
+
+    def chat(
+        self,
+        messages: list[dict[str, str]],
+        temperature: float = 0.1,
+        max_tokens: int = 2048,
+    ) -> str:
+        """Call OpenAI-compatible `/chat/completions` and return the stripped assistant text."""
+        if not self.cfg.chat_model:
+            raise RuntimeError("KERCHUNK_CHAT_MODEL is not configured.")
+        resp = self._http.post(
+            f"{self.cfg.chat_url}/chat/completions",
+            headers={"Authorization": f"Bearer {self.cfg.chat_api_key}"},
+            json={
+                "model": self.cfg.chat_model,
+                "messages": messages,
+                "temperature": temperature,
+                "max_tokens": max_tokens,
+            },
+            # Synthesis prompts can produce long responses on local hardware.
+            timeout=180.0,
+        )
+        resp.raise_for_status()
+        # Guard against providers that return `"content": null` when a response is empty.
+        content = resp.json()["choices"][0]["message"].get("content") or ""
+        return content.strip()
+
+    def close(self) -> None:
+        self._http.close()

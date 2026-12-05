@@ -1,0 +1,63 @@
+
+export KERCHUNK_EMBED_URL="http://localhost:11434/v1"
+export KERCHUNK_EMBED_MODEL="qwen3-embedding:0.6b"
+export KERCHUNK_EMBED_API_KEY="not-needed"
+export KERCHUNK_RERANK_URL="http://127.0.0.1:8012/v1"
+export KERCHUNK_RERANK_MODEL="qwen3-reranker-4b"
+export KERCHUNK_RERANK_API_KEY="not-needed"
+export KERCHUNK_CHAT_URL="http://localhost:11434/v1"
+export KERCHUNK_CHAT_MODEL="qwen3.8:27b"
+export KERCHUNK_CHAT_API_KEY="not-needed"
+
+
+curl -i http://127.0.0.1:8012/v1/rerank \
+   -H "Content-Type: application/json" \
+   -d '{
+      "model": "qwen3-reranker:4b",
+      "query": "hello function",
+      "documents": ["import os", "def hello(): return 1"],
+      "top_n": 2
+    }'
+
+
+python -c '
+from kerchunk.config import Config
+from kerchunk.client import InferenceClient
+cfg = Config.from_env()
+client = InferenceClient(cfg)
+vecs = client.embed(["def hello(): return 1"])
+print("Embed OK, dim =", len(vecs[0]))
+ranked = client.rerank("hello function", ["import os", "def hello(): return 1"], top_n=2)
+print("Rerank OK:", ranked)
+if cfg.chat_model:
+    reply = client.chat([{"role": "user", "content": "Reply with OK"}], max_tokens=512)
+    print("Chat OK:", reply)
+client.close()
+'
+
+python -c '
+import time
+from kerchunk.config import Config
+from kerchunk.client import InferenceClient
+from kerchunk.db import VectorStore
+from kerchunk.watcher import RepoIndexer
+cfg = Config.from_env()
+store = VectorStore(cfg.db_path)
+client = InferenceClient(cfg)
+indexer = RepoIndexer(cfg, store, client)
+indexer.start()
+indexer.initial_scan_complete.wait(timeout=60)
+print("Stats:", store.stats())
+q = "how does reranking work"
+q_vec = client.embed([q])[0]
+hits = store.search(q_vec, ["rerank"], limit=3)
+for h in hits:
+    fp = h["file_path"]
+    sl = h["start_line"]
+    el = h["end_line"]
+    sc = h["score"]
+    print(f"{fp}:{sl}-{el} score={sc}")
+indexer.stop()
+client.close()
+store.close()
+'

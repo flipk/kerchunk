@@ -1,0 +1,273 @@
+"""FastMCP server assembly, tool registration, and process lifecycle entry point.
+
+`create_server()` wires together configuration, the code and documentation
+DuckDB stores, the inference HTTP client, the background `RepoIndexer`, and
+(when `KERCHUNK_CHAT_MODEL` is set) the multi-hop researchers, then exposes
+them as MCP tools:
+- `search_code` / `search_docs`: single-hop hybrid search with optional reranking.
+- `code_research` / `doc_research`: conditionally registered multi-hop RAG tools.
+- `index_status`: health/progress summary for debugging and client inspection.
+
+`main()` configures stderr/file logging, starts background indexing, runs the
+MCP stdio event loop, and guarantees ordered resource teardown on exit.
+"""
+
+import logging
+import re
+import sys
+from fastmcp import FastMCP
+from .client import InferenceClient
+from .config import Config
+from .db import DocVectorStore, VectorStore
+from .research import CodeResearcher, DocResearcher, extract_doc_tokens
+from .watcher import RepoIndexer
+
+log = logging.getLogger("kerchunk.server")
+
+
+def create_server(
+    cfg: Config | None = None,
+) -> tuple[FastMCP, VectorStore, DocVectorStore, InferenceClient, RepoIndexer]:
+    """Instantiate all kerchunk components and register MCP tools on a `FastMCP` server."""
+    cfg = cfg or Config.from_env()
+    store = VectorStore(cfg.db_path)
+    doc_store = DocVectorStore(cfg.doc_db_path)
+    client = InferenceClient(cfg)
+    indexer = RepoIndexer(cfg, store, client, doc_store=doc_store)
+    # Multi-hop researchers require a chat model; omit their MCP tools when unconfigured
+    # so clients are not advertised tools that would fail on invocation.
+    researcher = CodeResearcher(cfg, store, client) if cfg.chat_model else None
+    doc_researcher = DocResearcher(cfg, doc_store, client) if cfg.chat_model else None
+
+    mcp = FastMCP("kerchunk")
+
+    @mcp.tool()
+    def search_code(
+        query: str,
+        limit: int = 8,
+        language: str | None = None,
+        path_prefix: str | None = None,
+    ) -> str:
+        """
+        Semantic + hybrid AST-aware code search over the current repository.
+        Use this first when locating implementations, symbols, architecture, or behavior
+        instead of running recursive grep or reading full files.
+        """
+        log.info(
+            "search_code query=%r limit=%d language=%s path_prefix=%s",
+            query,
+            limit,
+            language,
+            path_prefix,
+        )
+        query_vec = client.embed([query])[0]
+        tokens = [t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query)]
+        # Over-fetch 3x (at least 24) when a reranker is active so the cross-encoder
+        # can promote relevant hits that ranked lower under bi-encoder similarity alone.
+        candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
+
+        candidates = store.search(
+            query_embedding=query_vec,
+            keyword_terms=tokens,
+            limit=candidate_limit,
+            language=language,
+            path_prefix=path_prefix,
+        )
+
+        if not candidates:
+            # Surface index stats so the caller can tell whether the index is still warming up.
+            stats = store.stats()
+            return (
+                f"No matches found (indexed_files={stats['indexed_files']}, "
+                f"total_chunks={stats['total_chunks']}, "
+                f"initial_scan_complete={indexer.initial_scan_complete.is_set()})."
+            )
+
+        if cfg.rerank_model and len(candidates) > 1:
+            reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
+            if reranked:
+                # Reorder candidates by reranker score; bounds check guards against malformed responses.
+                candidates = [
+                    {**candidates[idx], "score": score}
+                    for idx, score in reranked
+                    if 0 <= idx < len(candidates)
+                ]
+            else:
+                # Fall back to the original hybrid DuckDB ranking if reranking failed.
+                candidates = candidates[:limit]
+        else:
+            candidates = candidates[:limit]
+
+        blocks: list[str] = []
+        for idx, hit in enumerate(candidates, start=1):
+            blocks.append(
+                f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
+                f"(scope: `{hit['symbol_path']}`, score: {hit['score']:.3f})\n"
+                f"```{hit['language']}\n{hit['content']}\n```"
+            )
+        return "\n\n".join(blocks)
+
+    if researcher is not None:
+        @mcp.tool()
+        def code_research(
+            question: str,
+            max_hops: int = 2,
+            language: str | None = None,
+            path_prefix: str | None = None,
+        ) -> str:
+            """
+            Deep multi-hop architectural code research. Decomposes complex questions into
+            multiple semantic/lexical searches, inspects gaps across files, and returns a
+            synthesized explanation with exact file:line citations.
+            """
+            log.info(
+                "code_research question=%r max_hops=%d language=%s path_prefix=%s",
+                question,
+                max_hops,
+                language,
+                path_prefix,
+            )
+            return researcher.run(
+                question=question,
+                max_hops=max_hops,
+                language=language,
+                path_prefix=path_prefix,
+            )
+
+    @mcp.tool()
+    def search_docs(
+        query: str,
+        limit: int = 8,
+        path_prefix: str | None = None,
+        section: str | None = None,
+    ) -> str:
+        """
+        Semantic + hybrid Markdown documentation search over the current repository.
+        Use this for manuals, datasheets, protocol specifications, register definitions,
+        and project Markdown docs instead of reading large documentation files in full.
+        """
+        log.info(
+            "search_docs query=%r limit=%d path_prefix=%s section=%s",
+            query,
+            limit,
+            path_prefix,
+            section,
+        )
+        query_vec = client.embed([query])[0]
+        tokens = extract_doc_tokens(query)
+        candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
+
+        candidates = doc_store.search(
+            query_embedding=query_vec,
+            keyword_terms=tokens,
+            limit=candidate_limit,
+            path_prefix=path_prefix,
+            section=section,
+        )
+
+        if not candidates:
+            stats = doc_store.stats()
+            return (
+                f"No documentation matches found (doc_files={stats['indexed_files']}, "
+                f"doc_chunks={stats['total_chunks']}, "
+                f"initial_doc_scan_complete={indexer.initial_doc_scan_complete.is_set()})."
+            )
+
+        if cfg.rerank_model and len(candidates) > 1:
+            reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
+            if reranked:
+                candidates = [
+                    {**candidates[idx], "score": score}
+                    for idx, score in reranked
+                    if 0 <= idx < len(candidates)
+                ]
+            else:
+                candidates = candidates[:limit]
+        else:
+            candidates = candidates[:limit]
+
+        blocks: list[str] = []
+        for idx, hit in enumerate(candidates, start=1):
+            table_tag = ", table" if hit["has_table"] else ""
+            blocks.append(
+                f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
+                f"(section: `{hit['section_path']}`{table_tag}, score: {hit['score']:.3f})\n"
+                f"{hit['content']}"
+            )
+        return "\n\n".join(blocks)
+
+    if doc_researcher is not None:
+        @mcp.tool()
+        def doc_research(
+            question: str,
+            max_hops: int = 2,
+            path_prefix: str | None = None,
+        ) -> str:
+            """
+            Deep multi-hop technical documentation research. Decomposes complex questions
+            about manuals, datasheets, or protocol specs into targeted searches, follows
+            cross-references, and returns a synthesized answer with file:line and section citations.
+            """
+            log.info(
+                "doc_research question=%r max_hops=%d path_prefix=%s",
+                question,
+                max_hops,
+                path_prefix,
+            )
+            return doc_researcher.run(
+                question=question,
+                max_hops=max_hops,
+                path_prefix=path_prefix,
+            )
+
+    @mcp.tool()
+    def index_status() -> dict:
+        """Returns current indexing progress, code/doc file & chunk counts, and active model config."""
+        log.info("index_status requested")
+        code_stats = store.stats()
+        doc_stats = doc_store.stats()
+        return {
+            **code_stats,
+            "doc_files": doc_stats["indexed_files"],
+            "doc_chunks": doc_stats["total_chunks"],
+            "initial_scan_complete": indexer.initial_scan_complete.is_set(),
+            "initial_doc_scan_complete": indexer.initial_doc_scan_complete.is_set(),
+            "root_dir": str(cfg.root_dir),
+            "db_path": str(cfg.db_path),
+            "doc_db_path": str(cfg.doc_db_path),
+            "embed_model": cfg.embed_model,
+            "rerank_model": cfg.rerank_model,
+            "chat_model": cfg.chat_model,
+        }
+
+    return mcp, store, doc_store, client, indexer
+
+
+def main() -> None:
+    """CLI entry point: configure logging, launch background indexing, and serve MCP over stdio."""
+    cfg = Config.from_env()
+    # Log to stderr (never stdout) because MCP stdio transport owns stdout for JSON-RPC frames.
+    handlers: list[logging.Handler] = [logging.StreamHandler(sys.stderr)]
+    if cfg.log_file is not None:
+        handlers.append(logging.FileHandler(cfg.log_file, encoding="utf-8"))
+    logging.basicConfig(
+        level=logging.INFO,
+        handlers=handlers,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    log.info("Starting kerchunk server for %s", cfg.root_dir)
+    mcp, store, doc_store, client, indexer = create_server(cfg)
+    indexer.start()
+    try:
+        mcp.run()
+    finally:
+        # Stop background indexer threads first so no in-flight work touches the
+        # HTTP client or DuckDB connections while they are being closed.
+        indexer.stop()
+        client.close()
+        store.close()
+        doc_store.close()
+
+
+if __name__ == "__main__":
+    main()

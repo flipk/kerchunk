@@ -1,0 +1,25 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "kerchunk"
+version = "0.1.0"
+description = "AST-aware semantic code search MCP server for OpenCode"
+requires-python = ">=3.11"
+dependencies = [
+    "fastmcp>=2.0.0",
+    "duckdb>=1.1.0",
+    "tree-sitter>=0.23.0",
+    "tree-sitter-language-pack>=0.7.0",
+    "watchdog>=4.0.0",
+    "httpx>=0.27.0",
+    "pathspec>=0.12.0",
+    "markdown-it-py>=3.0.0",
+]
+
+[project.scripts]
+kerchunk = "kerchunk.server:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

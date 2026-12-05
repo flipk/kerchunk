@@ -1,0 +1,330 @@
+"""Background repository scanner and live filesystem watcher (`RepoIndexer`).
+
+Keeps the code (`VectorStore`) and documentation (`DocVectorStore`) indexes in
+sync with the working tree using a producer-consumer pipeline:
+- Startup: starts dedicated daemon worker threads for code and docs, begins
+  watching the repo via `watchdog`, then runs `_initial_scan()` to enqueue all
+  eligible files and prune entries for files deleted while offline.
+- Real-time updates: `watchdog` callbacks (`on_created`, `on_modified`,
+  `on_deleted`, `on_moved`) push `(operation, path)` tuples onto the
+  appropriate queue.
+- Efficiency: workers coalesce rapid duplicate events for the same path, skip
+  unchanged files via SHA-256 content hashes, and batch embedding HTTP calls.
+"""
+
+import hashlib
+import logging
+from pathlib import Path
+import queue
+import threading
+import pathspec
+from watchdog.events import FileSystemEvent, FileSystemEventHandler
+from watchdog.observers import Observer
+
+from .chunker import chunk_source
+from .client import InferenceClient
+from .config import Config, DOC_EXTENSIONS, EXTENSION_TO_LANG, IGNORED_DIRS
+from .db import DocVectorStore, VectorStore
+from .doc_chunker import chunk_markdown
+
+log = logging.getLogger("kerchunk.watcher")
+
+
+class RepoIndexer(FileSystemEventHandler):
+    def __init__(
+        self,
+        cfg: Config,
+        store: VectorStore,
+        client: InferenceClient,
+        doc_store: DocVectorStore | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.store = store
+        self.doc_store = doc_store
+        self.client = client
+        self._gitignore = self._load_gitignore()
+        # Separate queues and worker threads let code and doc indexing progress
+        # independently (each writes to its own DuckDB file) so a huge manual
+        # does not stall code indexing or vice versa.
+        self._code_queue: queue.Queue[tuple[str, Path]] = queue.Queue()
+        self._doc_queue: queue.Queue[tuple[str, Path]] = queue.Queue()
+        self._stop_event = threading.Event()
+        self._observer = Observer()
+        self._code_worker = threading.Thread(
+            target=self._run_worker,
+            args=(self._code_queue, "code"),
+            daemon=True,
+        )
+        self._doc_worker = threading.Thread(
+            target=self._run_worker,
+            args=(self._doc_queue, "doc"),
+            daemon=True,
+        )
+        # Set only after all initially discovered files have been processed by
+        # their respective worker (signaled via a `"scan_done"` sentinel item).
+        self.initial_scan_complete = threading.Event()
+        self.initial_doc_scan_complete = threading.Event()
+
+    def _load_gitignore(self) -> pathspec.PathSpec:
+        """Load root `.gitignore` patterns using Git's wildmatch semantics."""
+        gi_path = self.cfg.root_dir / ".gitignore"
+        lines = gi_path.read_text(encoding="utf-8").splitlines() if gi_path.exists() else []
+        return pathspec.PathSpec.from_lines("gitwildmatch", lines)
+
+    def _classify_path(self, path: Path) -> str | None:
+        """Return `'code'`, `'doc'`, or `None` if the path should be ignored."""
+        suffix = path.suffix.lower()
+        if suffix in EXTENSION_TO_LANG:
+            kind = "code"
+        elif self.doc_store is not None and suffix in DOC_EXTENSIONS:
+            kind = "doc"
+        else:
+            return None
+
+        try:
+            rel = path.relative_to(self.cfg.root_dir)
+        except ValueError:
+            # Path is outside `root_dir` (e.g. a symlink target or unrelated event).
+            return None
+        if any(part in IGNORED_DIRS for part in rel.parts):
+            return None
+        if self._gitignore.match_file(rel.as_posix()):
+            return None
+        return kind
+
+    def _enqueue(self, kind: str, op: str, path: Path) -> None:
+        if kind == "code":
+            self._code_queue.put((op, path))
+        elif kind == "doc" and self.doc_store is not None:
+            self._doc_queue.put((op, path))
+
+    def start(self) -> None:
+        """Start worker threads, filesystem observer, and background initial scan."""
+        self._code_worker.start()
+        if self.doc_store is not None:
+            self._doc_worker.start()
+        else:
+            self.initial_doc_scan_complete.set()
+        # Start the watchdog observer *before* `_initial_scan` so file edits
+        # happening mid-scan are captured rather than missed.
+        self._observer.schedule(self, str(self.cfg.root_dir), recursive=True)
+        self._observer.start()
+        threading.Thread(target=self._initial_scan, daemon=True).start()
+
+    def stop(self) -> None:
+        """Signal shutdown and wait briefly for observer and worker threads to exit."""
+        self._stop_event.set()
+        self._observer.stop()
+        self._observer.join(timeout=2.0)
+        if self._code_worker.is_alive():
+            self._code_worker.join(timeout=5.0)
+        if self._doc_worker.is_alive():
+            self._doc_worker.join(timeout=5.0)
+
+    def _initial_scan(self) -> None:
+        """Walk the repository, enqueue all indexable files, and prune stale DB entries."""
+        log.info("Starting initial scan of %s", self.cfg.root_dir)
+        seen_code_paths: set[str] = set()
+        seen_doc_paths: set[str] = set()
+
+        for path in self.cfg.root_dir.rglob("*"):
+            if self._stop_event.is_set():
+                return
+            if not path.is_file():
+                continue
+            kind = self._classify_path(path)
+            if kind is None:
+                continue
+            rel = path.relative_to(self.cfg.root_dir).as_posix()
+            if kind == "code":
+                seen_code_paths.add(rel)
+                self._code_queue.put(("upsert", path))
+            elif kind == "doc":
+                seen_doc_paths.add(rel)
+                self._doc_queue.put(("upsert", path))
+
+        # Prune files deleted while kerchunk wasn't running by diffing DB keys against disk.
+        existing_code = self.store.list_indexed_files()
+        for stale in existing_code - seen_code_paths:
+            log.info("Pruning stale code file from index: %s", stale)
+            self.store.delete_file(stale)
+
+        if self.doc_store is not None:
+            existing_docs = self.doc_store.list_indexed_files()
+            for stale in existing_docs - seen_doc_paths:
+                log.info("Pruning stale doc file from index: %s", stale)
+                self.doc_store.delete_file(stale)
+            # Push a sentinel after all initial items so the worker marks scan completion
+            # only once every queued doc has actually been indexed.
+            self._doc_queue.put(("scan_done", Path()))
+
+        self._code_queue.put(("scan_done", Path()))
+
+    def on_created(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            p = Path(event.src_path)
+            kind = self._classify_path(p)
+            if kind is not None:
+                self._enqueue(kind, "upsert", p)
+
+    def on_modified(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            p = Path(event.src_path)
+            kind = self._classify_path(p)
+            if kind is not None:
+                self._enqueue(kind, "upsert", p)
+
+    def on_deleted(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            p = Path(event.src_path)
+            # Route by extension directly (skipping `_classify_path`) so any previously
+            # indexed entry is still cleaned up even if gitignore rules changed.
+            suffix = p.suffix.lower()
+            if suffix in EXTENSION_TO_LANG:
+                self._enqueue("code", "delete", p)
+            elif self.doc_store is not None and suffix in DOC_EXTENSIONS:
+                self._enqueue("doc", "delete", p)
+
+    def on_moved(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            # Model a rename/move as delete(src) + upsert(dest); editors using atomic
+            # temp-file-and-rename saves also trigger this path.
+            src = Path(event.src_path)
+            src_suffix = src.suffix.lower()
+            if src_suffix in EXTENSION_TO_LANG:
+                self._enqueue("code", "delete", src)
+            elif self.doc_store is not None and src_suffix in DOC_EXTENSIONS:
+                self._enqueue("doc", "delete", src)
+
+            dest = Path(event.dest_path)
+            kind = self._classify_path(dest)
+            if kind is not None:
+                self._enqueue(kind, "upsert", dest)
+
+    def _run_worker(self, work_queue: queue.Queue[tuple[str, Path]], kind: str) -> None:
+        """Consume queued file operations, coalescing bursts before indexing."""
+        while not self._stop_event.is_set():
+            try:
+                action, path = work_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
+
+            # Drain all currently queued events into a dict keyed by Path to coalesce
+            # rapid duplicate events (e.g. an editor firing multiple modify events on save)
+            # while preserving the most recent operation for each path.
+            pending: dict[Path, str] = {}
+            mark_scan_done = False
+            if action == "scan_done":
+                mark_scan_done = True
+            else:
+                pending[path] = action
+
+            while True:
+                try:
+                    next_act, next_path = work_queue.get_nowait()
+                    if next_act == "scan_done":
+                        mark_scan_done = True
+                    else:
+                        pending[next_path] = next_act
+                except queue.Empty:
+                    break
+
+            for target_path, op in pending.items():
+                if self._stop_event.is_set():
+                    return
+                try:
+                    if kind == "code":
+                        self._process_code(op, target_path)
+                    else:
+                        self._process_doc(op, target_path)
+                except Exception:
+                    log.exception("Failed to %s %s (%s)", op, target_path, kind)
+
+            # Set the completion event only *after* all coalesced items in this batch finish.
+            if mark_scan_done:
+                if kind == "code":
+                    self.initial_scan_complete.set()
+                    log.info("Initial code scan complete")
+                else:
+                    self.initial_doc_scan_complete.set()
+                    log.info("Initial doc scan complete")
+
+    def _process_code(self, op: str, path: Path) -> None:
+        """Delete or incrementally re-chunk and re-embed a single source file."""
+        try:
+            rel = path.relative_to(self.cfg.root_dir).as_posix()
+        except ValueError:
+            return
+
+        if op == "delete" or not path.exists():
+            log.info("Removing deleted code file from index: %s", rel)
+            self.store.delete_file(rel)
+            return
+
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            # File may have been transiently locked or removed between event and read.
+            return
+
+        # Skip unchanged files via SHA-256 so restarts and no-op saves don't re-embed.
+        digest = hashlib.sha256(raw).hexdigest()
+        if self.store.get_file_hash(rel) == digest:
+            return
+
+        lang = EXTENSION_TO_LANG[path.suffix.lower()]
+        chunks = chunk_source(
+            rel,
+            raw,
+            lang,
+            max_chars=self.cfg.max_chunk_chars,
+            min_chars=self.cfg.min_chunk_chars,
+            max_ast_depth=self.cfg.max_ast_depth,
+        )
+
+        # Batch embedding requests to respect server payload limits and maximize throughput.
+        embeddings: list[list[float]] = []
+        for i in range(0, len(chunks), self.cfg.embed_batch_size):
+            batch = [c.embed_text for c in chunks[i : i + self.cfg.embed_batch_size]]
+            embeddings.extend(self.client.embed(batch))
+
+        self.store.replace_file_chunks(rel, digest, chunks, embeddings)
+        log.info("Indexed code %s (%d chunks)", rel, len(chunks))
+
+    def _process_doc(self, op: str, path: Path) -> None:
+        """Delete or incrementally re-chunk and re-embed a single Markdown file."""
+        if self.doc_store is None:
+            return
+        try:
+            rel = path.relative_to(self.cfg.root_dir).as_posix()
+        except ValueError:
+            return
+
+        if op == "delete" or not path.exists():
+            log.info("Removing deleted doc file from index: %s", rel)
+            self.doc_store.delete_file(rel)
+            return
+
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            return
+
+        digest = hashlib.sha256(raw).hexdigest()
+        if self.doc_store.get_file_hash(rel) == digest:
+            return
+
+        chunks = chunk_markdown(
+            rel,
+            raw,
+            max_chars=self.cfg.doc_max_chunk_chars,
+            min_chars=self.cfg.doc_min_chunk_chars,
+        )
+
+        embeddings: list[list[float]] = []
+        for i in range(0, len(chunks), self.cfg.embed_batch_size):
+            batch = [c.embed_text for c in chunks[i : i + self.cfg.embed_batch_size]]
+            embeddings.extend(self.client.embed(batch))
+
+        self.doc_store.replace_file_chunks(rel, digest, chunks, embeddings)
+        log.info("Indexed doc %s (%d chunks)", rel, len(chunks))
