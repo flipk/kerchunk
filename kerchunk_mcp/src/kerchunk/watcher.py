@@ -25,9 +25,9 @@ from watchdog.observers import Observer
 
 from .chunker import chunk_source
 from .client import InferenceClient
-from .config import Config, DOC_EXTENSIONS, EXTENSION_TO_LANG, IGNORED_DIRS
+from .config import Config, DOC_EXTENSIONS, IGNORED_DIRS, detect_code_language
 from .db import DocVectorStore, VectorStore
-from .doc_chunker import chunk_markdown
+from .doc_chunker import chunk_markdown, chunk_plaintext
 from .telemetry import MetricsRegistry, TimingContext, format_debug_spans, record_meta, span
 
 log = logging.getLogger("kerchunk.watcher")
@@ -129,10 +129,9 @@ class RepoIndexer(FileSystemEventHandler):
 
     def _classify_path(self, path: Path) -> str | None:
         """Return `'code'`, `'doc'`, or `None` if the path should be ignored."""
-        suffix = path.suffix.lower()
-        if suffix in EXTENSION_TO_LANG:
+        if detect_code_language(path) is not None:
             kind = "code"
-        elif self.doc_store is not None and suffix in DOC_EXTENSIONS:
+        elif self.doc_store is not None and path.suffix.lower() in DOC_EXTENSIONS:
             kind = "doc"
         else:
             return None
@@ -251,12 +250,11 @@ class RepoIndexer(FileSystemEventHandler):
             if self._is_ignore_file(p):
                 self._reload_ignore_rules()
                 return
-            # Route by extension directly (skipping `_classify_path`) so any previously
+            # Route by language/extension directly (skipping `_classify_path`) so any previously
             # indexed entry is still cleaned up even if gitignore rules changed.
-            suffix = p.suffix.lower()
-            if suffix in EXTENSION_TO_LANG:
+            if detect_code_language(p) is not None:
                 self._enqueue("code", "delete", p)
-            elif self.doc_store is not None and suffix in DOC_EXTENSIONS:
+            elif self.doc_store is not None and p.suffix.lower() in DOC_EXTENSIONS:
                 self._enqueue("doc", "delete", p)
 
     def on_moved(self, event: FileSystemEvent) -> None:
@@ -269,10 +267,9 @@ class RepoIndexer(FileSystemEventHandler):
                 self._reload_ignore_rules()
                 return
 
-            src_suffix = src.suffix.lower()
-            if src_suffix in EXTENSION_TO_LANG:
+            if detect_code_language(src) is not None:
                 self._enqueue("code", "delete", src)
-            elif self.doc_store is not None and src_suffix in DOC_EXTENSIONS:
+            elif self.doc_store is not None and src.suffix.lower() in DOC_EXTENSIONS:
                 self._enqueue("doc", "delete", src)
 
             kind = self._classify_path(dest)
@@ -378,7 +375,9 @@ class RepoIndexer(FileSystemEventHandler):
                     self.metrics.record_index_file("code", tctx.summary(), chunks=0, skipped=True)
                 return
 
-            lang = EXTENSION_TO_LANG[path.suffix.lower()]
+            lang = detect_code_language(path)
+            if lang is None:
+                return
             with span("chunk_code", "python_cpu"):
                 chunks = chunk_source(
                     rel,
@@ -435,12 +434,20 @@ class RepoIndexer(FileSystemEventHandler):
                 return
 
             with span("chunk_doc", "python_cpu"):
-                chunks = chunk_markdown(
-                    rel,
-                    raw,
-                    max_chars=self.cfg.doc_max_chunk_chars,
-                    min_chars=self.cfg.doc_min_chunk_chars,
-                )
+                if path.suffix.lower() == ".txt":
+                    chunks = chunk_plaintext(
+                        rel,
+                        raw,
+                        max_chars=self.cfg.doc_max_chunk_chars,
+                        min_chars=self.cfg.doc_min_chunk_chars,
+                    )
+                else:
+                    chunks = chunk_markdown(
+                        rel,
+                        raw,
+                        max_chars=self.cfg.doc_max_chunk_chars,
+                        min_chars=self.cfg.doc_min_chunk_chars,
+                    )
 
             embeddings: list[list[float]] = []
             for i in range(0, len(chunks), self.cfg.embed_batch_size):

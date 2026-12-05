@@ -21,4 +21,4 @@ timeout_sec = 180
 max_image_dim = 2048
 unload_after_ollama = false
 verify_ssl = true
-# ca_bundle = "/etc/ssl/certs/corp-root-ca.pem"
+# ca_bundle = "/etc/ssl/certs/ca-certificates.crt"

@@ -111,6 +111,75 @@ def chunk_markdown(
     return chunks
 
 
+def chunk_plaintext(
+    file_path: str,
+    source_bytes: bytes,
+    max_chars: int = 3600,
+    min_chars: int = 300,
+) -> list[DocChunk]:
+    """Split plain text bytes into paragraph-bounded `DocChunk`s."""
+    source_text = source_bytes.decode("utf-8", errors="replace")
+    if not source_text.strip():
+        return []
+
+    lines = source_text.splitlines(keepends=True)
+    raw_blocks: list[_Block] = []
+    para_lines: list[str] = []
+    para_start = 1
+
+    def _flush_para(end_line: int) -> None:
+        nonlocal para_lines
+        if not para_lines:
+            return
+        text = "".join(para_lines).strip()
+        if text:
+            if len(text) <= max_chars:
+                raw_blocks.append(
+                    _Block(
+                        section_path="Document",
+                        start_line=para_start,
+                        end_line=end_line,
+                        text=text,
+                        has_table=False,
+                    )
+                )
+            else:
+                raw_blocks.extend(_split_lines_block(para_lines, para_start, "Document", max_chars))
+        para_lines = []
+
+    for line_no, line in enumerate(lines, start=1):
+        if not line.strip():
+            _flush_para(line_no - 1)
+        else:
+            if not para_lines:
+                para_start = line_no
+            para_lines.append(line)
+    _flush_para(len(lines))
+
+    merged_blocks = _merge_blocks(raw_blocks, max_chars, min_chars)
+    chunks: list[DocChunk] = []
+    for block in merged_blocks:
+        text = block.text.strip()
+        if not text:
+            continue
+        header = (
+            f"# File: {file_path} | Section: {block.section_path} "
+            f"| Lines: {block.start_line}-{block.end_line}\n"
+        )
+        chunks.append(
+            DocChunk(
+                file_path=file_path,
+                section_path=block.section_path,
+                start_line=block.start_line,
+                end_line=block.end_line,
+                has_table=False,
+                content=text,
+                embed_text=header + text,
+            )
+        )
+    return chunks
+
+
 def _extract_blocks(tokens: list, lines: list[str], max_chars: int) -> list[_Block]:
     """Walk top-level markdown-it tokens to produce `_Block`s with heading breadcrumbs."""
     blocks: list[_Block] = []

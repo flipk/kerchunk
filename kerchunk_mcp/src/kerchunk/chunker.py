@@ -23,8 +23,8 @@ from tree_sitter import Language, Node, Parser
 
 log = logging.getLogger(__name__)
 
-# Maps language names (from `config.EXTENSION_TO_LANG`) to `(module_name, factory_fn)`
-# for the individual prebuilt `tree-sitter-<lang>` wheel packages.
+# Maps language names (from `config.EXTENSION_TO_LANG` / `FILENAME_TO_LANG`) to
+# `(module_name, factory_fn)` for the individual prebuilt `tree-sitter-<lang>` wheel packages.
 _LANGUAGE_LOADERS: dict[str, tuple[str, str]] = {
     "python": ("tree_sitter_python", "language"),
     "javascript": ("tree_sitter_javascript", "language"),
@@ -37,7 +37,19 @@ _LANGUAGE_LOADERS: dict[str, tuple[str, str]] = {
     "java": ("tree_sitter_java", "language"),
     "csharp": ("tree_sitter_c_sharp", "language"),
     "bash": ("tree_sitter_bash", "language"),
+    "make": ("tree_sitter_make", "language"),
+    "json": ("tree_sitter_json", "language"),
+    "toml": ("tree_sitter_toml", "language"),
+    "yaml": ("tree_sitter_yaml", "language"),
+    "html": ("tree_sitter_html", "language"),
+    "css": ("tree_sitter_css", "language"),
+    "xml": ("tree_sitter_xml", "language_xml"),
+    "dockerfile": ("tree_sitter_dockerfile", "language"),
+    "perl": ("tree_sitter_perl", "language"),
 }
+
+# Languages without a prebuilt PyPI tree-sitter wheel; chunked by blank-line blocks.
+_FALLBACK_LANGUAGES: frozenset[str] = frozenset({"proto", "ini"})
 
 
 @lru_cache(maxsize=None)
@@ -91,14 +103,17 @@ def chunk_source(
     if not source_bytes.strip():
         return []
 
-    parser = _get_parser(language)
-    tree = parser.parse(source_bytes)
-    raw_spans = _split_node(
-        tree.root_node, source_bytes, max_chars, max_ast_depth=max_ast_depth
-    )
-    if raw_spans is None:
-        log.warning("Skipping %s: AST depth exceeds %d", file_path, max_ast_depth)
-        return []
+    if language in _FALLBACK_LANGUAGES:
+        raw_spans = _split_by_blank_lines(source_bytes, max_chars)
+    else:
+        parser = _get_parser(language)
+        tree = parser.parse(source_bytes)
+        raw_spans = _split_node(
+            tree.root_node, source_bytes, max_chars, max_ast_depth=max_ast_depth
+        )
+        if raw_spans is None:
+            log.warning("Skipping %s: AST depth exceeds %d", file_path, max_ast_depth)
+            return []
     merged = _merge_adjacent(raw_spans, max_chars, min_chars)
 
     chunks: list[CodeChunk] = []
@@ -216,6 +231,45 @@ def _split_by_lines(
 
     if acc_bytes > 0:
         spans.append((cur_start, cur_start + acc_bytes, cur_line, cur_line + acc_lines - 1, symbol))
+    return spans
+
+
+def _split_by_blank_lines(
+    source: bytes,
+    max_chars: int,
+) -> list[tuple[int, int, int, int, str]]:
+    """Split source bytes into blank-line-delimited blocks for languages without a grammar."""
+    spans: list[tuple[int, int, int, int, str]] = []
+    lines = source.splitlines(keepends=True)
+    offset = 0
+    block_start_byte: int | None = None
+    block_start_line = 1
+    block_end_byte = 0
+    block_end_line = 0
+
+    def _flush() -> None:
+        nonlocal block_start_byte
+        if block_start_byte is None:
+            return
+        if block_end_byte - block_start_byte <= max_chars:
+            spans.append((block_start_byte, block_end_byte, block_start_line, block_end_line, ""))
+        else:
+            spans.extend(_split_by_lines(block_start_byte, block_end_byte, block_start_line, source, max_chars, ""))
+        block_start_byte = None
+
+    for line_no, line in enumerate(lines, start=1):
+        line_len = len(line)
+        if not line.strip():
+            _flush()
+        else:
+            if block_start_byte is None:
+                block_start_byte = offset
+                block_start_line = line_no
+            block_end_byte = offset + line_len
+            block_end_line = line_no
+        offset += line_len
+
+    _flush()
     return spans
 
 

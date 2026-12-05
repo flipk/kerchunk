@@ -13,10 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 
-# Maps lowercase file extensions to tree-sitter grammar names (loaded from individual `tree-sitter-<lang>` wheels).
+# Maps lowercase file extensions to language names.
+# Most languages use individual prebuilt `tree-sitter-<lang>` wheels; languages
+# without a PyPI wheel (such as `proto` and `ini`) use blank-line block chunking.
 # Note that `.tsx` uses its own grammar distinct from `.ts`, while `.jsx` shares `javascript`.
 EXTENSION_TO_LANG: dict[str, str] = {
     ".py": "python",
+    ".pyi": "python",
     ".js": "javascript",
     ".jsx": "javascript",
     ".ts": "typescript",
@@ -29,14 +32,50 @@ EXTENSION_TO_LANG: dict[str, str] = {
     ".cc": "cpp",
     ".cxx": "cpp",
     ".hpp": "cpp",
+    ".hh": "cpp",
+    ".tcc": "cpp",
     ".java": "java",
     ".cs": "csharp",
     ".sh": "bash",
     ".bash": "bash",
+    ".mk": "make",
+    ".am": "make",
+    ".proto": "proto",
+    ".json": "json",
+    ".toml": "toml",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".html": "html",
+    ".htm": "html",
+    ".css": "css",
+    ".xml": "xml",
+    ".ini": "ini",
+    ".cfg": "ini",
+    ".conf": "ini",
+    ".pl": "perl",
+    ".pm": "perl",
 }
 
-# Markdown extensions indexed into the separate documentation vector store.
-DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown"})
+# Maps lowercase exact filenames (for extensionless or special-suffix build files)
+# to language names. Checked before `EXTENSION_TO_LANG`.
+FILENAME_TO_LANG: dict[str, str] = {
+    "makefile": "make",
+    "gnumakefile": "make",
+    "makefile.in": "make",
+    "dockerfile": "dockerfile",
+}
+
+
+def detect_code_language(path: Path) -> str | None:
+    """Return the code language for `path`, or `None` if it is not a supported code file."""
+    lang = FILENAME_TO_LANG.get(path.name.lower())
+    if lang is not None:
+        return lang
+    return EXTENSION_TO_LANG.get(path.suffix.lower())
+
+
+# Documentation extensions indexed into the separate documentation vector store.
+DOC_EXTENSIONS: frozenset[str] = frozenset({".md", ".markdown", ".txt"})
 
 # Directory names always excluded from scanning and watching, regardless of .gitignore.
 IGNORED_DIRS: frozenset[str] = frozenset({
