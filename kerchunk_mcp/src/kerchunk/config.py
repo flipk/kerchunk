@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 import os
 
-# Maps lowercase file extensions to tree-sitter grammar names (via tree-sitter-language-pack).
+# Maps lowercase file extensions to tree-sitter grammar names (loaded from individual `tree-sitter-<lang>` wheels).
 # Note that `.tsx` uses its own grammar distinct from `.ts`, while `.jsx` shares `javascript`.
 EXTENSION_TO_LANG: dict[str, str] = {
     ".py": "python",
@@ -69,6 +69,7 @@ class Config:
     doc_max_chunk_chars: int = 3600
     doc_min_chunk_chars: int = 300
     embed_batch_size: int = 32
+    ignore_patterns: tuple[str, ...] = ()
 
     @classmethod
     def from_env(cls, cwd: Path | None = None) -> "Config":
@@ -90,6 +91,13 @@ class Config:
             "yes",
             "on",
         }
+        raw_ignore = os.getenv("KERCHUNK_IGNORE_PATTERNS", "")
+        ignore_patterns = tuple(
+            p.strip()
+            for line in raw_ignore.splitlines()
+            for p in line.split(",")
+            if p.strip()
+        )
 
         return cls(
             root_dir=root,
@@ -112,6 +120,7 @@ class Config:
             max_ast_depth=int(os.getenv("KERCHUNK_MAX_AST_DEPTH", "200")),
             doc_max_chunk_chars=int(os.getenv("KERCHUNK_DOC_MAX_CHUNK_CHARS", "3600")),
             doc_min_chunk_chars=int(os.getenv("KERCHUNK_DOC_MIN_CHUNK_CHARS", "300")),
+            ignore_patterns=ignore_patterns,
         )
 
 

@@ -1,9 +1,0 @@
-fastmcp
-duckdb
-tree-sitter
-tree-sitter-language-pack
-watchdog
-httpx
-pathspec
-markdown-it-py
-setuptools

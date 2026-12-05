@@ -8,5 +8,14 @@ pillow
 pymupdf
 setuptools
 tree-sitter
-tree-sitter-language-pack
+tree-sitter-bash
+tree-sitter-c
+tree-sitter-c-sharp
+tree-sitter-cpp
+tree-sitter-go
+tree-sitter-java
+tree-sitter-javascript
+tree-sitter-python
+tree-sitter-rust
+tree-sitter-typescript
 watchdog

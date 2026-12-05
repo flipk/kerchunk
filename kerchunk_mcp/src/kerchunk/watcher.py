@@ -14,6 +14,7 @@ sync with the working tree using a producer-consumer pipeline:
 
 import hashlib
 import logging
+import os
 from pathlib import Path
 import queue
 import threading
@@ -47,7 +48,13 @@ class RepoIndexer(FileSystemEventHandler):
         self.client = client
         self.metrics = metrics
         self._scan_start_s: float | None = None
-        self._gitignore = self._load_gitignore()
+        self._ignore_lock = threading.Lock()
+        self._ignore_files: tuple[Path, ...] = (
+            self.cfg.root_dir / ".gitignore",
+            self.cfg.root_dir / ".kerchunkignore",
+            self.cfg.root_dir / ".kerchunk" / "ignore",
+        )
+        self._ignore_spec = self._load_ignore_spec()
         # Separate queues and worker threads let code and doc indexing progress
         # independently (each writes to its own DuckDB file) so a huge manual
         # does not stall code indexing or vice versa.
@@ -70,11 +77,55 @@ class RepoIndexer(FileSystemEventHandler):
         self.initial_scan_complete = threading.Event()
         self.initial_doc_scan_complete = threading.Event()
 
-    def _load_gitignore(self) -> pathspec.PathSpec:
-        """Load root `.gitignore` patterns using Git's wildmatch semantics."""
-        gi_path = self.cfg.root_dir / ".gitignore"
-        lines = gi_path.read_text(encoding="utf-8").splitlines() if gi_path.exists() else []
+    def _load_ignore_spec(self) -> pathspec.PathSpec:
+        """Load merged gitwildmatch rules from ignore files and `KERCHUNK_IGNORE_PATTERNS`."""
+        lines: list[str] = []
+        for ignore_file in self._ignore_files:
+            try:
+                if ignore_file.is_file():
+                    lines.extend(ignore_file.read_text(encoding="utf-8", errors="replace").splitlines())
+            except OSError:
+                log.warning("Could not read ignore file: %s", ignore_file)
+        if self.cfg.ignore_patterns:
+            lines.extend(self.cfg.ignore_patterns)
         return pathspec.PathSpec.from_lines("gitwildmatch", lines)
+
+    def _is_ignore_file(self, path: Path) -> bool:
+        try:
+            resolved = path.resolve()
+        except OSError:
+            resolved = path
+        return any(resolved == f for f in self._ignore_files)
+
+    def _is_ignored_dir(self, dir_path: Path) -> bool:
+        """Return True if a directory should be pruned during traversal."""
+        if dir_path.name in IGNORED_DIRS:
+            return True
+        try:
+            rel = dir_path.relative_to(self.cfg.root_dir).as_posix()
+        except ValueError:
+            return True
+        spec = self._ignore_spec
+        return spec.match_file(f"{rel}/")
+
+    def _reload_ignore_rules(self) -> None:
+        """Reload ignore specs and enqueue deletions for newly excluded indexed files."""
+        with self._ignore_lock:
+            self._ignore_spec = self._load_ignore_spec()
+            log.info("Reloaded ignore rules")
+
+            for rel in self.store.list_indexed_files():
+                path = self.cfg.root_dir / rel
+                if self._classify_path(path) is None:
+                    log.info("Pruning newly ignored code file: %s", rel)
+                    self._enqueue("code", "delete", path)
+
+            if self.doc_store is not None:
+                for rel in self.doc_store.list_indexed_files():
+                    path = self.cfg.root_dir / rel
+                    if self._classify_path(path) is None:
+                        log.info("Pruning newly ignored doc file: %s", rel)
+                        self._enqueue("doc", "delete", path)
 
     def _classify_path(self, path: Path) -> str | None:
         """Return `'code'`, `'doc'`, or `None` if the path should be ignored."""
@@ -93,7 +144,8 @@ class RepoIndexer(FileSystemEventHandler):
             return None
         if any(part in IGNORED_DIRS for part in rel.parts):
             return None
-        if self._gitignore.match_file(rel.as_posix()):
+        spec = self._ignore_spec
+        if spec.match_file(rel.as_posix()):
             return None
         return kind
 
@@ -133,21 +185,28 @@ class RepoIndexer(FileSystemEventHandler):
         seen_code_paths: set[str] = set()
         seen_doc_paths: set[str] = set()
 
-        for path in self.cfg.root_dir.rglob("*"):
+        for dirpath, dirnames, filenames in os.walk(self.cfg.root_dir):
             if self._stop_event.is_set():
                 return
-            if not path.is_file():
-                continue
-            kind = self._classify_path(path)
-            if kind is None:
-                continue
-            rel = path.relative_to(self.cfg.root_dir).as_posix()
-            if kind == "code":
-                seen_code_paths.add(rel)
-                self._code_queue.put(("upsert", path))
-            elif kind == "doc":
-                seen_doc_paths.add(rel)
-                self._doc_queue.put(("upsert", path))
+            current_dir = Path(dirpath)
+            # Prune ignored directories in-place so os.walk never descends into them.
+            dirnames[:] = [
+                d for d in dirnames if not self._is_ignored_dir(current_dir / d)
+            ]
+            for filename in filenames:
+                if self._stop_event.is_set():
+                    return
+                path = current_dir / filename
+                kind = self._classify_path(path)
+                if kind is None:
+                    continue
+                rel = path.relative_to(self.cfg.root_dir).as_posix()
+                if kind == "code":
+                    seen_code_paths.add(rel)
+                    self._code_queue.put(("upsert", path))
+                elif kind == "doc":
+                    seen_doc_paths.add(rel)
+                    self._doc_queue.put(("upsert", path))
 
         # Prune files deleted while kerchunk wasn't running by diffing DB keys against disk.
         existing_code = self.store.list_indexed_files()
@@ -169,6 +228,9 @@ class RepoIndexer(FileSystemEventHandler):
     def on_created(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
             p = Path(event.src_path)
+            if self._is_ignore_file(p):
+                self._reload_ignore_rules()
+                return
             kind = self._classify_path(p)
             if kind is not None:
                 self._enqueue(kind, "upsert", p)
@@ -176,6 +238,9 @@ class RepoIndexer(FileSystemEventHandler):
     def on_modified(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
             p = Path(event.src_path)
+            if self._is_ignore_file(p):
+                self._reload_ignore_rules()
+                return
             kind = self._classify_path(p)
             if kind is not None:
                 self._enqueue(kind, "upsert", p)
@@ -183,6 +248,9 @@ class RepoIndexer(FileSystemEventHandler):
     def on_deleted(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
             p = Path(event.src_path)
+            if self._is_ignore_file(p):
+                self._reload_ignore_rules()
+                return
             # Route by extension directly (skipping `_classify_path`) so any previously
             # indexed entry is still cleaned up even if gitignore rules changed.
             suffix = p.suffix.lower()
@@ -196,13 +264,17 @@ class RepoIndexer(FileSystemEventHandler):
             # Model a rename/move as delete(src) + upsert(dest); editors using atomic
             # temp-file-and-rename saves also trigger this path.
             src = Path(event.src_path)
+            dest = Path(event.dest_path)
+            if self._is_ignore_file(src) or self._is_ignore_file(dest):
+                self._reload_ignore_rules()
+                return
+
             src_suffix = src.suffix.lower()
             if src_suffix in EXTENSION_TO_LANG:
                 self._enqueue("code", "delete", src)
             elif self.doc_store is not None and src_suffix in DOC_EXTENSIONS:
                 self._enqueue("doc", "delete", src)
 
-            dest = Path(event.dest_path)
             kind = self._classify_path(dest)
             if kind is not None:
                 self._enqueue(kind, "upsert", dest)

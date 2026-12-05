@@ -15,12 +15,45 @@ concrete syntax tree and builds chunks in three stages:
    while `content` remains clean source code for display.
 """
 
+import importlib
 import logging
 from dataclasses import dataclass
-from tree_sitter import Node
-from tree_sitter_language_pack import get_parser
+from functools import lru_cache
+from tree_sitter import Language, Node, Parser
 
 log = logging.getLogger(__name__)
+
+# Maps language names (from `config.EXTENSION_TO_LANG`) to `(module_name, factory_fn)`
+# for the individual prebuilt `tree-sitter-<lang>` wheel packages.
+_LANGUAGE_LOADERS: dict[str, tuple[str, str]] = {
+    "python": ("tree_sitter_python", "language"),
+    "javascript": ("tree_sitter_javascript", "language"),
+    "typescript": ("tree_sitter_typescript", "language_typescript"),
+    "tsx": ("tree_sitter_typescript", "language_tsx"),
+    "rust": ("tree_sitter_rust", "language"),
+    "go": ("tree_sitter_go", "language"),
+    "c": ("tree_sitter_c", "language"),
+    "cpp": ("tree_sitter_cpp", "language"),
+    "java": ("tree_sitter_java", "language"),
+    "csharp": ("tree_sitter_c_sharp", "language"),
+    "bash": ("tree_sitter_bash", "language"),
+}
+
+
+@lru_cache(maxsize=None)
+def _get_language(language: str) -> Language:
+    """Load and cache a compiled tree-sitter `Language` from its installed wheel."""
+    loader = _LANGUAGE_LOADERS.get(language)
+    if loader is None:
+        raise ValueError(f"Unsupported tree-sitter language: {language!r}")
+    module_name, fn_name = loader
+    module = importlib.import_module(module_name)
+    return Language(getattr(module, fn_name)())
+
+
+def _get_parser(language: str) -> Parser:
+    """Return a fresh `Parser` configured for `language` (safe for concurrent use)."""
+    return Parser(_get_language(language))
 
 
 @dataclass(frozen=True)
@@ -58,7 +91,7 @@ def chunk_source(
     if not source_bytes.strip():
         return []
 
-    parser = get_parser(language)
+    parser = _get_parser(language)
     tree = parser.parse(source_bytes)
     raw_spans = _split_node(
         tree.root_node, source_bytes, max_chars, max_ast_depth=max_ast_depth

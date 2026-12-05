@@ -56,11 +56,11 @@ pip install -e "./kerchunk_pdf2md[dev]"
 
 ### What It Does
 
-- **AST-Aware Code Chunking:** Uses `tree-sitter` and `tree-sitter-language-pack` to split source files along semantic syntax boundaries (functions, classes, methods, blocks) rather than arbitrary line counts.
+- **AST-Aware Code Chunking:** Uses `tree-sitter` and prebuilt per-language grammar packages to split source files along semantic syntax boundaries (functions, classes, methods, blocks) rather than arbitrary line counts.
   - **Supported languages:** Python, JavaScript, TypeScript / TSX, Rust, Go, C, C++, Java, C#, and Bash.
 - **Structure-Aware Markdown Chunking:** Uses `markdown-it-py` to chunk `.md` and `.markdown` files along headings, sections, code fences, and tables while preserving section hierarchy paths.
 - **Local Vector & Hybrid Search:** Stores code embeddings in `.kerchunk/index.duckdb` and documentation embeddings in `.kerchunk/docs.duckdb`. Automatically adds `.kerchunk/` to `.git/info/exclude` so your repository stays clean.
-- **Live File Watching:** Runs a background `watchdog` observer to incrementally re-index code and documentation files as they are created, modified, or deleted, while respecting `.gitignore` rules and skipping common build/dependency directories.
+- **Live File Watching:** Runs a background `watchdog` observer to incrementally re-index code and documentation files as they are created, modified, or deleted, while respecting `.gitignore`, `.kerchunkignore`, `.kerchunk/ignore`, and `KERCHUNK_IGNORE_PATTERNS` (reloading ignore files automatically when edited) and skipping common build/dependency directories.
 - **Optional Reranking:** Supports an OpenAI-compatible reranker endpoint to re-score top hybrid search candidates for higher precision.
 - **Multi-Hop Code & Doc Research:** When a chat model is configured, enables iterative, multi-hop research that decomposes complex questions into multiple searches and synthesizes answers with exact `file_path:start_line-end_line` (and section) citations.
 
@@ -104,6 +104,19 @@ pip install -e "./kerchunk_pdf2md[dev]"
 | `KERCHUNK_MIN_CHUNK_CHARS` | `300` | Minimum character size per AST code chunk. |
 | `KERCHUNK_DOC_MAX_CHUNK_CHARS` | `3600` | Maximum character size per Markdown documentation chunk. |
 | `KERCHUNK_DOC_MIN_CHUNK_CHARS` | `300` | Minimum character size per Markdown documentation chunk. |
+| `KERCHUNK_IGNORE_PATTERNS` | *(empty)* | Comma- or newline-separated `gitwildmatch` patterns to exclude from indexing (merged with `.gitignore`, `.kerchunkignore`, and `.kerchunk/ignore`). |
+
+### Excluding Files & Directories
+
+`kerchunk` excludes paths using the following sources, all evaluated with Git's `gitwildmatch` syntax:
+
+1. **Built-in ignored directories:** `.git`, `.kerchunk`, `.hg`, `.svn`, `node_modules`, `__pycache__`, `.venv`, `venv`, `target`, `build`, `dist`, `.next`, `.cache`, `bin`, and `obj` are always skipped.
+2. **`.gitignore`** (repo root): Standard repository ignore rules.
+3. **`.kerchunkignore`** (repo root): Shareable, repo-specific exclusions for git-tracked files you don't want indexed (e.g., vendored code, generated files, large test fixtures).
+4. **`.kerchunk/ignore`**: Local-only personal exclusions. Because `.kerchunk/` is automatically added to `.git/info/exclude`, this file stays untracked.
+5. **`KERCHUNK_IGNORE_PATTERNS`**: Comma- or newline-separated patterns passed via environment variable (useful for global or per-client overrides in `opencode.json`).
+
+Edits to `.gitignore`, `.kerchunkignore`, or `.kerchunk/ignore` are detected automatically while `kerchunk` is running—rules reload live and newly excluded files are pruned from the index without requiring a restart.
 
 ### Custom / Airgapped TLS Certificates
 
