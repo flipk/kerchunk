@@ -62,6 +62,7 @@ class Config:
     chat_model: str | None
     chat_api_key: str
     log_file: Path | None = None
+    include_timing: bool = False
     max_chunk_chars: int = 2400
     min_chunk_chars: int = 300
     max_ast_depth: int = 200
@@ -83,6 +84,12 @@ class Config:
         default_url = os.getenv("KERCHUNK_BASE_URL", "http://localhost:8000/v1").rstrip("/")
         default_key = os.getenv("KERCHUNK_API_KEY", "not-needed")
         log_enabled = os.getenv("KERCHUNK_LOG_FILE", "").strip().lower() in {"1", "true", "yes", "on"}
+        include_timing = os.getenv("KERCHUNK_INCLUDE_TIMING", "").strip().lower() in {
+            "1",
+            "true",
+            "yes",
+            "on",
+        }
 
         return cls(
             root_dir=root,
@@ -99,6 +106,7 @@ class Config:
             chat_model=os.getenv("KERCHUNK_CHAT_MODEL") or None,
             chat_api_key=os.getenv("KERCHUNK_CHAT_API_KEY") or default_key,
             log_file=db_dir / "kerchunk.log" if log_enabled else None,
+            include_timing=include_timing,
             max_chunk_chars=int(os.getenv("KERCHUNK_MAX_CHUNK_CHARS", "2400")),
             min_chunk_chars=int(os.getenv("KERCHUNK_MIN_CHUNK_CHARS", "300")),
             max_ast_depth=int(os.getenv("KERCHUNK_MAX_AST_DEPTH", "200")),

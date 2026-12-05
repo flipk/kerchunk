@@ -19,6 +19,7 @@ import re
 from .client import InferenceClient
 from .config import Config
 from .db import DocVectorStore, VectorStore
+from .telemetry import record_meta, span, stage
 
 # Three-stage system prompts for code research (plan -> gap check -> synthesis).
 _DECOMPOSE_PROMPT = """You are a code search planner. Given a developer's question about a codebase, generate 2 to 4 focused search queries to locate the relevant implementations, data structures, and call paths.
@@ -83,19 +84,20 @@ def extract_doc_tokens(query: str) -> list[str]:
 
 def _parse_json_list(raw: str) -> list[str]:
     """Extract a JSON list of strings even if wrapped in markdown fences or `<think>` tags."""
-    # Reasoning models (e.g. Qwen3, DeepSeek-R1) may emit `<think>...</think>` reasoning
-    # blocks before the JSON answer; strip them before searching for the `[...]` array.
-    cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
-    match = re.search(r"\[.*?\]", cleaned, flags=re.DOTALL)
-    if not match:
+    with span("parse_json", "python_cpu"):
+        # Reasoning models (e.g. Qwen3, DeepSeek-R1) may emit `<think>...</think>` reasoning
+        # blocks before the JSON answer; strip them before searching for the `[...]` array.
+        cleaned = re.sub(r"<think>.*?</think>", "", raw, flags=re.DOTALL).strip()
+        match = re.search(r"\[.*?\]", cleaned, flags=re.DOTALL)
+        if not match:
+            return []
+        try:
+            parsed = json.loads(match.group(0))
+            if isinstance(parsed, list):
+                return [str(x).strip() for x in parsed if str(x).strip()]
+        except json.JSONDecodeError:
+            pass
         return []
-    try:
-        parsed = json.loads(match.group(0))
-        if isinstance(parsed, list):
-            return [str(x).strip() for x in parsed if str(x).strip()]
-    except json.JSONDecodeError:
-        pass
-    return []
 
 
 class CodeResearcher:
@@ -144,30 +146,33 @@ class CodeResearcher:
                 hits = hits[:per_query_limit]
 
             # Deduplicate identical chunks retrieved by multiple sub-queries, keeping the best score.
-            for hit in hits:
-                key = f"{hit['file_path']}:{hit['start_line']}:{hit['end_line']}"
-                if key not in deduped or hit["score"] > deduped[key]["score"]:
-                    deduped[key] = hit
+            with span("dedup_rank", "python_cpu"):
+                for hit in hits:
+                    key = f"{hit['file_path']}:{hit['start_line']}:{hit['end_line']}"
+                    if key not in deduped or hit["score"] > deduped[key]["score"]:
+                        deduped[key] = hit
 
-        return sorted(deduped.values(), key=lambda h: h["score"], reverse=True)
+        with span("dedup_rank", "python_cpu"):
+            return sorted(deduped.values(), key=lambda h: h["score"], reverse=True)
 
     @staticmethod
     def _format_context(chunks: list[dict], max_total_chars: int = 36000) -> str:
         """Render chunks into Markdown code fences up to a character budget."""
-        blocks: list[str] = []
-        used = 0
-        for c in chunks:
-            block = (
-                f"### {c['file_path']}:{c['start_line']}-{c['end_line']} "
-                f"(scope: `{c['symbol_path']}`)\n"
-                f"```{c['language']}\n{c['content']}\n```"
-            )
-            # Stop once adding the next chunk would exceed the prompt context budget.
-            if used + len(block) > max_total_chars:
-                break
-            blocks.append(block)
-            used += len(block)
-        return "\n\n".join(blocks)
+        with span("format_context", "python_cpu", evidence_chunks=len(chunks)):
+            blocks: list[str] = []
+            used = 0
+            for c in chunks:
+                block = (
+                    f"### {c['file_path']}:{c['start_line']}-{c['end_line']} "
+                    f"(scope: `{c['symbol_path']}`)\n"
+                    f"```{c['language']}\n{c['content']}\n```"
+                )
+                # Stop once adding the next chunk would exceed the prompt context budget.
+                if used + len(block) > max_total_chars:
+                    break
+                blocks.append(block)
+                used += len(block)
+            return "\n\n".join(blocks)
 
     def run(
         self,
@@ -178,15 +183,17 @@ class CodeResearcher:
     ) -> str:
         """Execute multi-hop code research and return a cited architectural explanation."""
         # Step 1: Decompose question into targeted sub-queries (fall back to raw question on parse failure).
-        raw_plan = self.client.chat(
-            [
-                {"role": "system", "content": _DECOMPOSE_PROMPT},
-                {"role": "user", "content": question},
-            ],
-            temperature=0.1,
-            max_tokens=1024,
-        )
+        with stage("decompose"):
+            raw_plan = self.client.chat(
+                [
+                    {"role": "system", "content": _DECOMPOSE_PROMPT},
+                    {"role": "user", "content": question},
+                ],
+                temperature=0.1,
+                max_tokens=1024,
+            )
         sub_queries = _parse_json_list(raw_plan)[:4] or [question]
+        record_meta(sub_queries=len(sub_queries))
 
         # Hop 1: Initial retrieval across all planned sub-queries.
         evidence: dict[str, dict] = {}
@@ -195,23 +202,25 @@ class CodeResearcher:
             evidence[key] = hit
 
         if not evidence:
+            record_meta(evidence_chunks=0)
             return "No relevant code chunks were found in the index to answer this question."
 
         # Hop 2+: Gap detection and follow-up retrieval (`max_hops - 1` because Hop 1 already ran).
-        for _ in range(max(0, max_hops - 1)):
+        for hop_idx in range(1, max(0, max_hops - 1) + 1):
             ranked = sorted(evidence.values(), key=lambda h: h["score"], reverse=True)[:14]
             context_preview = self._format_context(ranked, max_total_chars=24000)
-            raw_gaps = self.client.chat(
-                [
-                    {"role": "system", "content": _GAP_PROMPT},
-                    {
-                        "role": "user",
-                        "content": f"Question: {question}\n\nRetrieved Snippets:\n{context_preview}",
-                    },
-                ],
-                temperature=0.1,
-                max_tokens=1024,
-            )
+            with stage(f"gap_hop_{hop_idx}"):
+                raw_gaps = self.client.chat(
+                    [
+                        {"role": "system", "content": _GAP_PROMPT},
+                        {
+                            "role": "user",
+                            "content": f"Question: {question}\n\nRetrieved Snippets:\n{context_preview}",
+                        },
+                    ],
+                    temperature=0.1,
+                    max_tokens=1024,
+                )
             followup_queries = _parse_json_list(raw_gaps)[:2]
             if not followup_queries:
                 # Model reported `[]` (sufficient context); stop hopping early.
@@ -224,19 +233,21 @@ class CodeResearcher:
                     evidence[key] = hit
 
         # Final Step: Synthesize architectural answer with exact file:line citations.
+        record_meta(evidence_chunks=len(evidence))
         final_chunks = sorted(evidence.values(), key=lambda h: h["score"], reverse=True)[:18]
         final_context = self._format_context(final_chunks, max_total_chars=36000)
-        answer = self.client.chat(
-            [
-                {"role": "system", "content": _SYNTHESIS_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"Question: {question}\n\nCode Context:\n{final_context}",
-                },
-            ],
-            temperature=0.1,
-            max_tokens=8192,
-        )
+        with stage("synthesis"):
+            answer = self.client.chat(
+                [
+                    {"role": "system", "content": _SYNTHESIS_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"Question: {question}\n\nCode Context:\n{final_context}",
+                    },
+                ],
+                temperature=0.1,
+                max_tokens=8192,
+            )
         return answer
 
 
@@ -282,29 +293,32 @@ class DocResearcher:
             else:
                 hits = hits[:per_query_limit]
 
-            for hit in hits:
-                key = f"{hit['file_path']}:{hit['start_line']}:{hit['end_line']}"
-                if key not in deduped or hit["score"] > deduped[key]["score"]:
-                    deduped[key] = hit
+            with span("dedup_rank", "python_cpu"):
+                for hit in hits:
+                    key = f"{hit['file_path']}:{hit['start_line']}:{hit['end_line']}"
+                    if key not in deduped or hit["score"] > deduped[key]["score"]:
+                        deduped[key] = hit
 
-        return sorted(deduped.values(), key=lambda h: h["score"], reverse=True)
+        with span("dedup_rank", "python_cpu"):
+            return sorted(deduped.values(), key=lambda h: h["score"], reverse=True)
 
     @staticmethod
     def _format_context(chunks: list[dict], max_total_chars: int = 36000) -> str:
         """Render doc chunks with file:line and section breadcrumbs up to a character budget."""
-        blocks: list[str] = []
-        used = 0
-        for c in chunks:
-            block = (
-                f"### {c['file_path']}:{c['start_line']}-{c['end_line']} "
-                f"(section: `{c['section_path']}`)\n"
-                f"{c['content']}"
-            )
-            if used + len(block) > max_total_chars:
-                break
-            blocks.append(block)
-            used += len(block)
-        return "\n\n".join(blocks)
+        with span("format_context", "python_cpu", evidence_chunks=len(chunks)):
+            blocks: list[str] = []
+            used = 0
+            for c in chunks:
+                block = (
+                    f"### {c['file_path']}:{c['start_line']}-{c['end_line']} "
+                    f"(section: `{c['section_path']}`)\n"
+                    f"{c['content']}"
+                )
+                if used + len(block) > max_total_chars:
+                    break
+                blocks.append(block)
+                used += len(block)
+            return "\n\n".join(blocks)
 
     def run(
         self,
@@ -313,15 +327,17 @@ class DocResearcher:
         path_prefix: str | None = None,
     ) -> str:
         """Execute multi-hop documentation research and return a cited specification answer."""
-        raw_plan = self.client.chat(
-            [
-                {"role": "system", "content": _DOC_DECOMPOSE_PROMPT},
-                {"role": "user", "content": question},
-            ],
-            temperature=0.1,
-            max_tokens=1024,
-        )
+        with stage("decompose"):
+            raw_plan = self.client.chat(
+                [
+                    {"role": "system", "content": _DOC_DECOMPOSE_PROMPT},
+                    {"role": "user", "content": question},
+                ],
+                temperature=0.1,
+                max_tokens=1024,
+            )
         sub_queries = _parse_json_list(raw_plan)[:4] or [question]
+        record_meta(sub_queries=len(sub_queries))
 
         evidence: dict[str, dict] = {}
         for hit in self._retrieve_for_queries(sub_queries, per_query_limit=6, path_prefix=path_prefix):
@@ -329,22 +345,24 @@ class DocResearcher:
             evidence[key] = hit
 
         if not evidence:
+            record_meta(evidence_chunks=0)
             return "No relevant documentation chunks were found in the index to answer this question."
 
-        for _ in range(max(0, max_hops - 1)):
+        for hop_idx in range(1, max(0, max_hops - 1) + 1):
             ranked = sorted(evidence.values(), key=lambda h: h["score"], reverse=True)[:14]
             context_preview = self._format_context(ranked, max_total_chars=24000)
-            raw_gaps = self.client.chat(
-                [
-                    {"role": "system", "content": _DOC_GAP_PROMPT},
-                    {
-                        "role": "user",
-                        "content": f"Question: {question}\n\nRetrieved Snippets:\n{context_preview}",
-                    },
-                ],
-                temperature=0.1,
-                max_tokens=1024,
-            )
+            with stage(f"gap_hop_{hop_idx}"):
+                raw_gaps = self.client.chat(
+                    [
+                        {"role": "system", "content": _DOC_GAP_PROMPT},
+                        {
+                            "role": "user",
+                            "content": f"Question: {question}\n\nRetrieved Snippets:\n{context_preview}",
+                        },
+                    ],
+                    temperature=0.1,
+                    max_tokens=1024,
+                )
             followup_queries = _parse_json_list(raw_gaps)[:2]
             if not followup_queries:
                 break
@@ -355,17 +373,19 @@ class DocResearcher:
                 if key not in evidence or hit["score"] > evidence[key]["score"]:
                     evidence[key] = hit
 
+        record_meta(evidence_chunks=len(evidence))
         final_chunks = sorted(evidence.values(), key=lambda h: h["score"], reverse=True)[:18]
         final_context = self._format_context(final_chunks, max_total_chars=36000)
-        answer = self.client.chat(
-            [
-                {"role": "system", "content": _DOC_SYNTHESIS_PROMPT},
-                {
-                    "role": "user",
-                    "content": f"Question: {question}\n\nDocumentation Context:\n{final_context}",
-                },
-            ],
-            temperature=0.1,
-            max_tokens=8192,
-        )
+        with stage("synthesis"):
+            answer = self.client.chat(
+                [
+                    {"role": "system", "content": _DOC_SYNTHESIS_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"Question: {question}\n\nDocumentation Context:\n{final_context}",
+                    },
+                ],
+                temperature=0.1,
+                max_tokens=8192,
+            )
         return answer

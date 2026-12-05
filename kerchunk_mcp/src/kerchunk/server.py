@@ -20,6 +20,14 @@ from .client import InferenceClient
 from .config import Config
 from .db import DocVectorStore, VectorStore
 from .research import CodeResearcher, DocResearcher, extract_doc_tokens
+from .telemetry import (
+    MetricsRegistry,
+    TimingContext,
+    format_debug_spans,
+    format_perf_log,
+    format_timing_footer,
+    span,
+)
 from .watcher import RepoIndexer
 
 log = logging.getLogger("kerchunk.server")
@@ -30,16 +38,27 @@ def create_server(
 ) -> tuple[FastMCP, VectorStore, DocVectorStore, InferenceClient, RepoIndexer]:
     """Instantiate all kerchunk components and register MCP tools on a `FastMCP` server."""
     cfg = cfg or Config.from_env()
+    metrics = MetricsRegistry()
     store = VectorStore(cfg.db_path)
     doc_store = DocVectorStore(cfg.doc_db_path)
     client = InferenceClient(cfg)
-    indexer = RepoIndexer(cfg, store, client, doc_store=doc_store)
+    indexer = RepoIndexer(cfg, store, client, doc_store=doc_store, metrics=metrics)
     # Multi-hop researchers require a chat model; omit their MCP tools when unconfigured
     # so clients are not advertised tools that would fail on invocation.
     researcher = CodeResearcher(cfg, store, client) if cfg.chat_model else None
     doc_researcher = DocResearcher(cfg, doc_store, client) if cfg.chat_model else None
 
     mcp = FastMCP("kerchunk")
+
+    def _finalize_tool(tctx: TimingContext, result: str) -> str:
+        summary = tctx.summary()
+        metrics.record_tool(summary)
+        log.info("%s", format_perf_log(summary))
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("%s", format_debug_spans(summary))
+        if cfg.include_timing:
+            return result + format_timing_footer(summary)
+        return result
 
     @mcp.tool()
     def search_code(
@@ -60,52 +79,58 @@ def create_server(
             language,
             path_prefix,
         )
-        query_vec = client.embed([query])[0]
-        tokens = [t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query)]
-        # Over-fetch 3x (at least 24) when a reranker is active so the cross-encoder
-        # can promote relevant hits that ranked lower under bi-encoder similarity alone.
-        candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
+        with TimingContext(
+            "search_code", {"limit": limit, "rerank_enabled": bool(cfg.rerank_model)}
+        ) as tctx:
+            query_vec = client.embed([query])[0]
+            with span("tokenize", "python_cpu"):
+                tokens = [t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query)]
+            # Over-fetch 3x (at least 24) when a reranker is active so the cross-encoder
+            # can promote relevant hits that ranked lower under bi-encoder similarity alone.
+            candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
 
-        candidates = store.search(
-            query_embedding=query_vec,
-            keyword_terms=tokens,
-            limit=candidate_limit,
-            language=language,
-            path_prefix=path_prefix,
-        )
-
-        if not candidates:
-            # Surface index stats so the caller can tell whether the index is still warming up.
-            stats = store.stats()
-            return (
-                f"No matches found (indexed_files={stats['indexed_files']}, "
-                f"total_chunks={stats['total_chunks']}, "
-                f"initial_scan_complete={indexer.initial_scan_complete.is_set()})."
+            candidates = store.search(
+                query_embedding=query_vec,
+                keyword_terms=tokens,
+                limit=candidate_limit,
+                language=language,
+                path_prefix=path_prefix,
             )
 
-        if cfg.rerank_model and len(candidates) > 1:
-            reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
-            if reranked:
-                # Reorder candidates by reranker score; bounds check guards against malformed responses.
-                candidates = [
-                    {**candidates[idx], "score": score}
-                    for idx, score in reranked
-                    if 0 <= idx < len(candidates)
-                ]
+            if not candidates:
+                # Surface index stats so the caller can tell whether the index is still warming up.
+                stats = store.stats()
+                result = (
+                    f"No matches found (indexed_files={stats['indexed_files']}, "
+                    f"total_chunks={stats['total_chunks']}, "
+                    f"initial_scan_complete={indexer.initial_scan_complete.is_set()})."
+                )
             else:
-                # Fall back to the original hybrid DuckDB ranking if reranking failed.
-                candidates = candidates[:limit]
-        else:
-            candidates = candidates[:limit]
+                if cfg.rerank_model and len(candidates) > 1:
+                    reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
+                    if reranked:
+                        # Reorder candidates by reranker score; bounds check guards against malformed responses.
+                        candidates = [
+                            {**candidates[idx], "score": score}
+                            for idx, score in reranked
+                            if 0 <= idx < len(candidates)
+                        ]
+                    else:
+                        # Fall back to the original hybrid DuckDB ranking if reranking failed.
+                        candidates = candidates[:limit]
+                else:
+                    candidates = candidates[:limit]
 
-        blocks: list[str] = []
-        for idx, hit in enumerate(candidates, start=1):
-            blocks.append(
-                f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
-                f"(scope: `{hit['symbol_path']}`, score: {hit['score']:.3f})\n"
-                f"```{hit['language']}\n{hit['content']}\n```"
-            )
-        return "\n\n".join(blocks)
+                with span("format_output", "python_cpu"):
+                    blocks: list[str] = []
+                    for idx, hit in enumerate(candidates, start=1):
+                        blocks.append(
+                            f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
+                            f"(scope: `{hit['symbol_path']}`, score: {hit['score']:.3f})\n"
+                            f"```{hit['language']}\n{hit['content']}\n```"
+                        )
+                    result = "\n\n".join(blocks)
+        return _finalize_tool(tctx, result)
 
     if researcher is not None:
         @mcp.tool()
@@ -127,12 +152,17 @@ def create_server(
                 language,
                 path_prefix,
             )
-            return researcher.run(
-                question=question,
-                max_hops=max_hops,
-                language=language,
-                path_prefix=path_prefix,
-            )
+            with TimingContext(
+                "code_research",
+                {"max_hops": max_hops, "rerank_enabled": bool(cfg.rerank_model)},
+            ) as tctx:
+                result = researcher.run(
+                    question=question,
+                    max_hops=max_hops,
+                    language=language,
+                    path_prefix=path_prefix,
+                )
+            return _finalize_tool(tctx, result)
 
     @mcp.tool()
     def search_docs(
@@ -153,48 +183,54 @@ def create_server(
             path_prefix,
             section,
         )
-        query_vec = client.embed([query])[0]
-        tokens = extract_doc_tokens(query)
-        candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
+        with TimingContext(
+            "search_docs", {"limit": limit, "rerank_enabled": bool(cfg.rerank_model)}
+        ) as tctx:
+            query_vec = client.embed([query])[0]
+            with span("tokenize", "python_cpu"):
+                tokens = extract_doc_tokens(query)
+            candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
 
-        candidates = doc_store.search(
-            query_embedding=query_vec,
-            keyword_terms=tokens,
-            limit=candidate_limit,
-            path_prefix=path_prefix,
-            section=section,
-        )
-
-        if not candidates:
-            stats = doc_store.stats()
-            return (
-                f"No documentation matches found (doc_files={stats['indexed_files']}, "
-                f"doc_chunks={stats['total_chunks']}, "
-                f"initial_doc_scan_complete={indexer.initial_doc_scan_complete.is_set()})."
+            candidates = doc_store.search(
+                query_embedding=query_vec,
+                keyword_terms=tokens,
+                limit=candidate_limit,
+                path_prefix=path_prefix,
+                section=section,
             )
 
-        if cfg.rerank_model and len(candidates) > 1:
-            reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
-            if reranked:
-                candidates = [
-                    {**candidates[idx], "score": score}
-                    for idx, score in reranked
-                    if 0 <= idx < len(candidates)
-                ]
+            if not candidates:
+                stats = doc_store.stats()
+                result = (
+                    f"No documentation matches found (doc_files={stats['indexed_files']}, "
+                    f"doc_chunks={stats['total_chunks']}, "
+                    f"initial_doc_scan_complete={indexer.initial_doc_scan_complete.is_set()})."
+                )
             else:
-                candidates = candidates[:limit]
-        else:
-            candidates = candidates[:limit]
+                if cfg.rerank_model and len(candidates) > 1:
+                    reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
+                    if reranked:
+                        candidates = [
+                            {**candidates[idx], "score": score}
+                            for idx, score in reranked
+                            if 0 <= idx < len(candidates)
+                        ]
+                    else:
+                        candidates = candidates[:limit]
+                else:
+                    candidates = candidates[:limit]
 
-        blocks: list[str] = []
-        for idx, hit in enumerate(candidates, start=1):
-            table_tag = ", table" if hit["has_table"] else ""
-            blocks.append(
-                f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
-                f"(section: `{hit['section_path']}`{table_tag}, score: {hit['score']:.3f})\n"
-                f"{hit['content']}"
-            )
-        return "\n\n".join(blocks)
+                with span("format_output", "python_cpu"):
+                    blocks: list[str] = []
+                    for idx, hit in enumerate(candidates, start=1):
+                        table_tag = ", table" if hit["has_table"] else ""
+                        blocks.append(
+                            f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
+                            f"(section: `{hit['section_path']}`{table_tag}, score: {hit['score']:.3f})\n"
+                            f"{hit['content']}"
+                        )
+                    result = "\n\n".join(blocks)
+        return _finalize_tool(tctx, result)
 
     if doc_researcher is not None:
         @mcp.tool()
@@ -214,11 +250,16 @@ def create_server(
                 max_hops,
                 path_prefix,
             )
-            return doc_researcher.run(
-                question=question,
-                max_hops=max_hops,
-                path_prefix=path_prefix,
-            )
+            with TimingContext(
+                "doc_research",
+                {"max_hops": max_hops, "rerank_enabled": bool(cfg.rerank_model)},
+            ) as tctx:
+                result = doc_researcher.run(
+                    question=question,
+                    max_hops=max_hops,
+                    path_prefix=path_prefix,
+                )
+            return _finalize_tool(tctx, result)
 
     @mcp.tool()
     def index_status() -> dict:
@@ -238,7 +279,14 @@ def create_server(
             "embed_model": cfg.embed_model,
             "rerank_model": cfg.rerank_model,
             "chat_model": cfg.chat_model,
+            "indexing_perf": metrics.indexing_summary(),
         }
+
+    @mcp.tool()
+    def perf_stats(reset: bool = False) -> dict:
+        """Returns live in-memory timing breakdowns, p95 latencies, and indexing throughput."""
+        log.info("perf_stats requested reset=%s", reset)
+        return metrics.snapshot(reset=reset)
 
     return mcp, store, doc_store, client, indexer
 

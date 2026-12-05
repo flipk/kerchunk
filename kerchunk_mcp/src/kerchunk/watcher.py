@@ -17,6 +17,7 @@ import logging
 from pathlib import Path
 import queue
 import threading
+import time
 import pathspec
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -26,6 +27,7 @@ from .client import InferenceClient
 from .config import Config, DOC_EXTENSIONS, EXTENSION_TO_LANG, IGNORED_DIRS
 from .db import DocVectorStore, VectorStore
 from .doc_chunker import chunk_markdown
+from .telemetry import MetricsRegistry, TimingContext, format_debug_spans, record_meta, span
 
 log = logging.getLogger("kerchunk.watcher")
 
@@ -37,11 +39,14 @@ class RepoIndexer(FileSystemEventHandler):
         store: VectorStore,
         client: InferenceClient,
         doc_store: DocVectorStore | None = None,
+        metrics: MetricsRegistry | None = None,
     ) -> None:
         self.cfg = cfg
         self.store = store
         self.doc_store = doc_store
         self.client = client
+        self.metrics = metrics
+        self._scan_start_s: float | None = None
         self._gitignore = self._load_gitignore()
         # Separate queues and worker threads let code and doc indexing progress
         # independently (each writes to its own DuckDB file) so a huge manual
@@ -123,6 +128,7 @@ class RepoIndexer(FileSystemEventHandler):
 
     def _initial_scan(self) -> None:
         """Walk the repository, enqueue all indexable files, and prune stale DB entries."""
+        self._scan_start_s = time.perf_counter()
         log.info("Starting initial scan of %s", self.cfg.root_dir)
         seen_code_paths: set[str] = set()
         seen_doc_paths: set[str] = set()
@@ -242,6 +248,28 @@ class RepoIndexer(FileSystemEventHandler):
 
             # Set the completion event only *after* all coalesced items in this batch finish.
             if mark_scan_done:
+                wall_ms = (
+                    (time.perf_counter() - self._scan_start_s) * 1000.0
+                    if self._scan_start_s is not None
+                    else 0.0
+                )
+                if self.metrics is not None:
+                    self.metrics.record_initial_scan(kind, wall_ms)  # type: ignore[arg-type]
+                    idx_stats = self.metrics.indexing_summary()[kind]
+                    log.info(
+                        "PERF initial_%s_scan total=%.2fs | files=%d (skipped=%d, %.1f/s) | "
+                        "chunks=%d (%.1f/s) | embed=%.1f%% | chunk=%.1f%% | db_write=%.1f%%",
+                        kind,
+                        wall_ms / 1000.0,
+                        idx_stats["files_processed"],
+                        idx_stats["files_skipped"],
+                        idx_stats["files_per_sec"],
+                        idx_stats["chunks_indexed"],
+                        idx_stats["chunks_per_sec"],
+                        idx_stats["embed_pct"],
+                        idx_stats["chunk_pct"],
+                        idx_stats["db_write_pct"],
+                    )
                 if kind == "code":
                     self.initial_scan_complete.set()
                     log.info("Initial code scan complete")
@@ -261,34 +289,48 @@ class RepoIndexer(FileSystemEventHandler):
             self.store.delete_file(rel)
             return
 
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            # File may have been transiently locked or removed between event and read.
-            return
+        with TimingContext("index_code", {"file": rel}) as tctx:
+            try:
+                with span("file_read", "db_io"):
+                    raw = path.read_bytes()
+            except OSError:
+                # File may have been transiently locked or removed between event and read.
+                return
 
-        # Skip unchanged files via SHA-256 so restarts and no-op saves don't re-embed.
-        digest = hashlib.sha256(raw).hexdigest()
-        if self.store.get_file_hash(rel) == digest:
-            return
+            # Skip unchanged files via SHA-256 so restarts and no-op saves don't re-embed.
+            with span("sha256", "python_cpu"):
+                digest = hashlib.sha256(raw).hexdigest()
+            if self.store.get_file_hash(rel) == digest:
+                record_meta(skipped_unchanged=True)
+                if self.metrics is not None:
+                    self.metrics.record_index_file("code", tctx.summary(), chunks=0, skipped=True)
+                return
 
-        lang = EXTENSION_TO_LANG[path.suffix.lower()]
-        chunks = chunk_source(
-            rel,
-            raw,
-            lang,
-            max_chars=self.cfg.max_chunk_chars,
-            min_chars=self.cfg.min_chunk_chars,
-            max_ast_depth=self.cfg.max_ast_depth,
-        )
+            lang = EXTENSION_TO_LANG[path.suffix.lower()]
+            with span("chunk_code", "python_cpu"):
+                chunks = chunk_source(
+                    rel,
+                    raw,
+                    lang,
+                    max_chars=self.cfg.max_chunk_chars,
+                    min_chars=self.cfg.min_chunk_chars,
+                    max_ast_depth=self.cfg.max_ast_depth,
+                )
 
-        # Batch embedding requests to respect server payload limits and maximize throughput.
-        embeddings: list[list[float]] = []
-        for i in range(0, len(chunks), self.cfg.embed_batch_size):
-            batch = [c.embed_text for c in chunks[i : i + self.cfg.embed_batch_size]]
-            embeddings.extend(self.client.embed(batch))
+            # Batch embedding requests to respect server payload limits and maximize throughput.
+            embeddings: list[list[float]] = []
+            for i in range(0, len(chunks), self.cfg.embed_batch_size):
+                batch = [c.embed_text for c in chunks[i : i + self.cfg.embed_batch_size]]
+                embeddings.extend(self.client.embed(batch))
 
-        self.store.replace_file_chunks(rel, digest, chunks, embeddings)
+            self.store.replace_file_chunks(rel, digest, chunks, embeddings)
+            record_meta(chunks=len(chunks), skipped_unchanged=False)
+
+        summary = tctx.summary()
+        if self.metrics is not None:
+            self.metrics.record_index_file("code", summary, chunks=len(chunks), skipped=False)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("%s", format_debug_spans(summary))
         log.info("Indexed code %s (%d chunks)", rel, len(chunks))
 
     def _process_doc(self, op: str, path: Path) -> None:
@@ -305,26 +347,40 @@ class RepoIndexer(FileSystemEventHandler):
             self.doc_store.delete_file(rel)
             return
 
-        try:
-            raw = path.read_bytes()
-        except OSError:
-            return
+        with TimingContext("index_doc", {"file": rel}) as tctx:
+            try:
+                with span("file_read", "db_io"):
+                    raw = path.read_bytes()
+            except OSError:
+                return
 
-        digest = hashlib.sha256(raw).hexdigest()
-        if self.doc_store.get_file_hash(rel) == digest:
-            return
+            with span("sha256", "python_cpu"):
+                digest = hashlib.sha256(raw).hexdigest()
+            if self.doc_store.get_file_hash(rel) == digest:
+                record_meta(skipped_unchanged=True)
+                if self.metrics is not None:
+                    self.metrics.record_index_file("doc", tctx.summary(), chunks=0, skipped=True)
+                return
 
-        chunks = chunk_markdown(
-            rel,
-            raw,
-            max_chars=self.cfg.doc_max_chunk_chars,
-            min_chars=self.cfg.doc_min_chunk_chars,
-        )
+            with span("chunk_doc", "python_cpu"):
+                chunks = chunk_markdown(
+                    rel,
+                    raw,
+                    max_chars=self.cfg.doc_max_chunk_chars,
+                    min_chars=self.cfg.doc_min_chunk_chars,
+                )
 
-        embeddings: list[list[float]] = []
-        for i in range(0, len(chunks), self.cfg.embed_batch_size):
-            batch = [c.embed_text for c in chunks[i : i + self.cfg.embed_batch_size]]
-            embeddings.extend(self.client.embed(batch))
+            embeddings: list[list[float]] = []
+            for i in range(0, len(chunks), self.cfg.embed_batch_size):
+                batch = [c.embed_text for c in chunks[i : i + self.cfg.embed_batch_size]]
+                embeddings.extend(self.client.embed(batch))
 
-        self.doc_store.replace_file_chunks(rel, digest, chunks, embeddings)
+            self.doc_store.replace_file_chunks(rel, digest, chunks, embeddings)
+            record_meta(chunks=len(chunks), skipped_unchanged=False)
+
+        summary = tctx.summary()
+        if self.metrics is not None:
+            self.metrics.record_index_file("doc", summary, chunks=len(chunks), skipped=False)
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug("%s", format_debug_spans(summary))
         log.info("Indexed doc %s (%d chunks)", rel, len(chunks))

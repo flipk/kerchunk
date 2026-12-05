@@ -18,11 +18,25 @@ Key design details:
   error codes, and register names rank alongside semantic matches.
 """
 
+from contextlib import contextmanager
 from pathlib import Path
 import threading
+from typing import Iterator
 import duckdb
 from .chunker import CodeChunk
 from .doc_chunker import DocChunk
+from .telemetry import span
+
+
+@contextmanager
+def _locked(lock: threading.Lock) -> Iterator[None]:
+    """Acquire `lock` while timing lock contention separately from SQL execution."""
+    with span("db_lock_wait", "db_io"):
+        lock.acquire()
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class VectorStore:
@@ -58,11 +72,12 @@ class VectorStore:
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_file ON code_chunks(file_path);")
 
     def get_file_hash(self, file_path: str) -> str | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT sha256 FROM indexed_files WHERE file_path = ?", [file_path]
-            ).fetchone()
-            return row[0] if row else None
+        with _locked(self._lock):
+            with span("db_hash_check", "db_io"):
+                row = self._conn.execute(
+                    "SELECT sha256 FROM indexed_files WHERE file_path = ?", [file_path]
+                ).fetchone()
+                return row[0] if row else None
 
     def replace_file_chunks(
         self,
@@ -72,53 +87,55 @@ class VectorStore:
         embeddings: list[list[float]],
     ) -> None:
         """Atomically replace all stored chunks and the SHA-256 hash for a single file."""
-        with self._lock:
-            # Explicit transaction ensures readers never see a file mid-update
-            # (with old chunks deleted before new ones are inserted).
-            self._conn.execute("BEGIN TRANSACTION")
-            try:
-                self._conn.execute("DELETE FROM code_chunks WHERE file_path = ?", [file_path])
-                if chunks:
-                    rows = [
-                        (
-                            # Append `idx` to guarantee uniqueness even if two chunks
-                            # happen to share the same start/end line range.
-                            f"{c.file_path}:{c.start_line}:{c.end_line}:{idx}",
-                            c.file_path,
-                            c.language,
-                            c.symbol_path,
-                            c.start_line,
-                            c.end_line,
-                            c.content,
-                            emb,
+        with _locked(self._lock):
+            with span("db_write", "db_io", chunk_count=len(chunks)):
+                # Explicit transaction ensures readers never see a file mid-update
+                # (with old chunks deleted before new ones are inserted).
+                self._conn.execute("BEGIN TRANSACTION")
+                try:
+                    self._conn.execute("DELETE FROM code_chunks WHERE file_path = ?", [file_path])
+                    if chunks:
+                        rows = [
+                            (
+                                # Append `idx` to guarantee uniqueness even if two chunks
+                                # happen to share the same start/end line range.
+                                f"{c.file_path}:{c.start_line}:{c.end_line}:{idx}",
+                                c.file_path,
+                                c.language,
+                                c.symbol_path,
+                                c.start_line,
+                                c.end_line,
+                                c.content,
+                                emb,
+                            )
+                            for idx, (c, emb) in enumerate(zip(chunks, embeddings))
+                        ]
+                        self._conn.executemany(
+                            "INSERT INTO code_chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            rows,
                         )
-                        for idx, (c, emb) in enumerate(zip(chunks, embeddings))
-                    ]
-                    self._conn.executemany(
-                        "INSERT INTO code_chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        rows,
+                    # Upsert the file's content hash so unchanged files are skipped on restart.
+                    self._conn.execute(
+                        """
+                        INSERT INTO indexed_files (file_path, sha256, chunk_count, updated_at)
+                        VALUES (?, ?, ?, now())
+                        ON CONFLICT (file_path) DO UPDATE SET
+                            sha256 = excluded.sha256,
+                            chunk_count = excluded.chunk_count,
+                            updated_at = excluded.updated_at
+                        """,
+                        [file_path, sha256, len(chunks)],
                     )
-                # Upsert the file's content hash so unchanged files are skipped on restart.
-                self._conn.execute(
-                    """
-                    INSERT INTO indexed_files (file_path, sha256, chunk_count, updated_at)
-                    VALUES (?, ?, ?, now())
-                    ON CONFLICT (file_path) DO UPDATE SET
-                        sha256 = excluded.sha256,
-                        chunk_count = excluded.chunk_count,
-                        updated_at = excluded.updated_at
-                    """,
-                    [file_path, sha256, len(chunks)],
-                )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+                    self._conn.execute("COMMIT")
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
 
     def delete_file(self, file_path: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM code_chunks WHERE file_path = ?", [file_path])
-            self._conn.execute("DELETE FROM indexed_files WHERE file_path = ?", [file_path])
+        with _locked(self._lock):
+            with span("db_write", "db_io", chunk_count=0):
+                self._conn.execute("DELETE FROM code_chunks WHERE file_path = ?", [file_path])
+                self._conn.execute("DELETE FROM indexed_files WHERE file_path = ?", [file_path])
 
     def list_indexed_files(self) -> set[str]:
         with self._lock:
@@ -180,8 +197,10 @@ class VectorStore:
         # SELECT vec_score, SELECT hybrid_score vec, SELECT lexical terms, WHERE clauses, LIMIT.
         full_params = [query_embedding, query_embedding, *lexical_params, *where_params, limit]
 
-        with self._lock:
-            rows = self._conn.execute(sql, full_params).fetchall()
+        with _locked(self._lock):
+            with span("db_search", "db_io", candidate_limit=limit) as meta:
+                rows = self._conn.execute(sql, full_params).fetchall()
+                meta["result_count"] = len(rows)
 
         return [
             {
@@ -238,11 +257,12 @@ class DocVectorStore:
             self._conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_chunks_file ON doc_chunks(file_path);")
 
     def get_file_hash(self, file_path: str) -> str | None:
-        with self._lock:
-            row = self._conn.execute(
-                "SELECT sha256 FROM indexed_files WHERE file_path = ?", [file_path]
-            ).fetchone()
-            return row[0] if row else None
+        with _locked(self._lock):
+            with span("db_hash_check", "db_io"):
+                row = self._conn.execute(
+                    "SELECT sha256 FROM indexed_files WHERE file_path = ?", [file_path]
+                ).fetchone()
+                return row[0] if row else None
 
     def replace_file_chunks(
         self,
@@ -252,48 +272,50 @@ class DocVectorStore:
         embeddings: list[list[float]],
     ) -> None:
         """Atomically replace all stored documentation chunks and hash for a single file."""
-        with self._lock:
-            self._conn.execute("BEGIN TRANSACTION")
-            try:
-                self._conn.execute("DELETE FROM doc_chunks WHERE file_path = ?", [file_path])
-                if chunks:
-                    rows = [
-                        (
-                            f"{c.file_path}:{c.start_line}:{c.end_line}:{idx}",
-                            c.file_path,
-                            c.section_path,
-                            c.start_line,
-                            c.end_line,
-                            c.has_table,
-                            c.content,
-                            emb,
+        with _locked(self._lock):
+            with span("db_write", "db_io", chunk_count=len(chunks)):
+                self._conn.execute("BEGIN TRANSACTION")
+                try:
+                    self._conn.execute("DELETE FROM doc_chunks WHERE file_path = ?", [file_path])
+                    if chunks:
+                        rows = [
+                            (
+                                f"{c.file_path}:{c.start_line}:{c.end_line}:{idx}",
+                                c.file_path,
+                                c.section_path,
+                                c.start_line,
+                                c.end_line,
+                                c.has_table,
+                                c.content,
+                                emb,
+                            )
+                            for idx, (c, emb) in enumerate(zip(chunks, embeddings))
+                        ]
+                        self._conn.executemany(
+                            "INSERT INTO doc_chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                            rows,
                         )
-                        for idx, (c, emb) in enumerate(zip(chunks, embeddings))
-                    ]
-                    self._conn.executemany(
-                        "INSERT INTO doc_chunks VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                        rows,
+                    self._conn.execute(
+                        """
+                        INSERT INTO indexed_files (file_path, sha256, chunk_count, updated_at)
+                        VALUES (?, ?, ?, now())
+                        ON CONFLICT (file_path) DO UPDATE SET
+                            sha256 = excluded.sha256,
+                            chunk_count = excluded.chunk_count,
+                            updated_at = excluded.updated_at
+                        """,
+                        [file_path, sha256, len(chunks)],
                     )
-                self._conn.execute(
-                    """
-                    INSERT INTO indexed_files (file_path, sha256, chunk_count, updated_at)
-                    VALUES (?, ?, ?, now())
-                    ON CONFLICT (file_path) DO UPDATE SET
-                        sha256 = excluded.sha256,
-                        chunk_count = excluded.chunk_count,
-                        updated_at = excluded.updated_at
-                    """,
-                    [file_path, sha256, len(chunks)],
-                )
-                self._conn.execute("COMMIT")
-            except Exception:
-                self._conn.execute("ROLLBACK")
-                raise
+                    self._conn.execute("COMMIT")
+                except Exception:
+                    self._conn.execute("ROLLBACK")
+                    raise
 
     def delete_file(self, file_path: str) -> None:
-        with self._lock:
-            self._conn.execute("DELETE FROM doc_chunks WHERE file_path = ?", [file_path])
-            self._conn.execute("DELETE FROM indexed_files WHERE file_path = ?", [file_path])
+        with _locked(self._lock):
+            with span("db_write", "db_io", chunk_count=0):
+                self._conn.execute("DELETE FROM doc_chunks WHERE file_path = ?", [file_path])
+                self._conn.execute("DELETE FROM indexed_files WHERE file_path = ?", [file_path])
 
     def list_indexed_files(self) -> set[str]:
         with self._lock:
@@ -354,8 +376,10 @@ class DocVectorStore:
         """
         full_params = [query_embedding, query_embedding, *lexical_params, *where_params, limit]
 
-        with self._lock:
-            rows = self._conn.execute(sql, full_params).fetchall()
+        with _locked(self._lock):
+            with span("db_search", "db_io", candidate_limit=limit) as meta:
+                rows = self._conn.execute(sql, full_params).fetchall()
+                meta["result_count"] = len(rows)
 
         return [
             {

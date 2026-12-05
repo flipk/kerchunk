@@ -73,6 +73,7 @@ pip install -e "./kerchunk_pdf2md[dev]"
 | `search_docs` | Hybrid semantic + lexical Markdown documentation search, with optional `limit`, `path_prefix`, and `section` filters. |
 | `doc_research` | Deep multi-hop technical documentation research across manuals, datasheets, specs, and Markdown docs (enabled when `KERCHUNK_CHAT_MODEL` is set). |
 | `index_status` | Reports code and documentation indexing progress, file/chunk counts, database paths, and active model configuration. |
+| `perf_stats` | Reports live in-memory timing breakdowns (model vs. DuckDB I/O vs. Python CPU), p95 latencies, and indexing throughput; accepts `reset=True` to clear stats. |
 
 ### Model Requirements
 
@@ -98,6 +99,7 @@ pip install -e "./kerchunk_pdf2md[dev]"
 | `KERCHUNK_CHAT_MODEL` | *(disabled)* | Chat model name. Leave unset to disable `code_research` and `doc_research`. |
 | `KERCHUNK_CHAT_API_KEY` | `KERCHUNK_API_KEY` | API key for the chat endpoint. |
 | `KERCHUNK_LOG_FILE` | `false` | Set to `true`/`1`/`yes`/`on` to also write logs to `.kerchunk/kerchunk.log`. |
+| `KERCHUNK_INCLUDE_TIMING` | `false` | Set to `true`/`1`/`yes`/`on` to append a compact one-line timing footer to search and research tool responses. |
 | `KERCHUNK_MAX_CHUNK_CHARS` | `2400` | Maximum character size per AST code chunk. |
 | `KERCHUNK_MIN_CHUNK_CHARS` | `300` | Minimum character size per AST code chunk. |
 | `KERCHUNK_DOC_MAX_CHUNK_CHARS` | `3600` | Maximum character size per Markdown documentation chunk. |
