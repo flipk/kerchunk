@@ -363,9 +363,11 @@ def _render_region_png(
     *,
     max_image_dim: int = 2048,
     zoom: float = 3.5,
+    padding: tuple[float, float, float, float] = (6.0, 6.0, 6.0, 6.0),
 ) -> tuple[str, Path]:
     render_dir.mkdir(parents=True, exist_ok=True)
-    clip = pymupdf.Rect(bbox) + (-6, -6, 6, 6)
+    pad_l, pad_t, pad_r, pad_b = padding
+    clip = pymupdf.Rect(bbox) + (-pad_l, -pad_t, pad_r, pad_b)
     clip = clip & page.rect
 
     width_px = clip.width * zoom
@@ -911,11 +913,13 @@ def extract_pdf(
                             (bbox, reason, None) for bbox, reason in figure_regions
                         ] + complex_table_regions
                         for bbox, reason, fallback_md in all_region_specs:
+                            pad = (4.0, 2.0, 4.0, 1.5) if reason == "complex_table" else (6.0, 6.0, 6.0, 6.0)
                             item_id, img_path = _render_region_png(
                                 page,
                                 bbox,
                                 resolved_render_dir,
                                 max_image_dim=max_image_dim,
+                                padding=pad,
                             )
                             caption = _find_nearby_caption(bbox, text_blocks)
                             local_heading, local_context = _find_local_context(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-PROMPT_VERSION = "v2"
+PROMPT_VERSION = "v3"
 
 DocType = Literal["hardware", "general"]
 ItemKind = Literal["figure", "full_page"]
@@ -15,8 +15,10 @@ Transcribe the provided diagram, figure, register bitfield, timing diagram, or t
 
 Strict rules:
 1. NEVER summarize, paraphrase, or omit technical details. Preserve every table/figure title, register name, hex offset, port/instance qualifier, bit range, field name, access type (R/W, RO, WO, W1C, etc.), reset value, active-low/high polarity, and timing constraint verbatim. Read each row's qualifier independently rather than copying from adjacent rows.
-2. Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe each register or bitfield slice as a compact Markdown table (`| Bits | Field | Access | Reset | Notes |`, omitting columns not present in the image).
+2. Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe each register or bitfield slice using the fixed 5-column schema `| Bits | Field | Access | Reset | Notes |`, putting `-` for any attribute not shown in the image.
 3. Verify exact bit widths and column ranges independently on EVERY row:
+   - Determine every field's bit range strictly from the column header numbers directly above that field's box—never infer bit positions from the field's index number (e.g., a 2-bit field like MODE14[1:0] under columns 29 and 28 is `29:28`, NOT `14:13`).
+   - Adjacent fields MUST have contiguous, non-overlapping bit ranges stepping down from MSB to LSB (e.g., `31:30`, `29:28`, `27:26`—never overlapping like `15:14`, `14:13`).
    - Scan every bit range (e.g., upper and lower halves) independently—do NOT assume a range is `Reserved` just because an adjacent row is.
    - A field with NO bracketed width suffix is a 1-bit field spanning 1 bit column. NEVER append `[1:0]` or `[3:0]` unless literally printed in the image.
    - A field WITH a bracketed width suffix spans the exact number of bit columns indicated.
@@ -51,7 +53,7 @@ Transcribe the entire PDF page in reading order as clean, self-contained GitHub-
 
 Strict rules:
 - Preserve heading levels (#, ##, ###), prose paragraphs, equations, register names, hex offsets, port/instance qualifiers, bit ranges, access types (R/W, RO, W1C), reset values, signal names, and timing parameters verbatim.
-- Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe register maps as compact subsections per register (`| Bits | Field | Access | Reset | Notes |`, omitting columns not present in the image), verifying bit widths independently on every row and grouping consecutive identical 1-bit fields.
+- Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe register maps as compact subsections per register using the fixed 5-column schema `| Bits | Field | Access | Reset | Notes |` (putting `-` for any attribute not shown in the image), determining bit ranges strictly from the column header numbers above each box, ensuring contiguous non-overlapping bit ranges, and grouping consecutive identical 1-bit fields.
 - Format all other tables as valid top-level GFM pipe tables (do NOT wrap in `>` blockquotes or code fences).
 - Omit running page headers, footers, and standalone page numbers.
 - Output ONLY the transcribed Markdown content with no preamble, thinking summary, or commentary."""
