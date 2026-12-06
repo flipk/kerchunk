@@ -125,13 +125,13 @@ class VLMClient:
         *,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 4096,
+        max_tokens: int = 32768,
         temperature: float = 0.0,
     ) -> VLMResponse:
         """Send a base64-encoded PNG to /chat/completions and return the transcription."""
         b64_png = base64.b64encode(image_bytes).decode("ascii")
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
-        payload = {
+        payload: dict[str, Any] = {
             "model": self.config.model,
             "temperature": temperature,
             "max_tokens": max_tokens,
@@ -149,8 +149,12 @@ class VLMClient:
                 },
             ],
         }
+        if self.config.unload_after_ollama:
+            payload["think"] = False
 
         last_error: Exception | None = None
+        empty_attempts = 0
+        max_empty_retries = 1
         for attempt in range(self.max_retries + 1):
             start = time.perf_counter()
             try:
@@ -202,6 +206,21 @@ class VLMClient:
                 ) from exc
 
             content = _extract_message_text(data)
+            if not content.strip():
+                empty_attempts += 1
+                last_error = VLMError("VLM returned empty transcription content")
+                if empty_attempts <= max_empty_retries and attempt < self.max_retries:
+                    logger.warning(
+                        "VLM returned empty content (empty attempt %d/%d), retrying...",
+                        empty_attempts,
+                        max_empty_retries + 1,
+                    )
+                    self._sleep_backoff(attempt)
+                    continue
+                raise VLMError(
+                    f"VLM endpoint {url} returned empty transcription content after "
+                    f"{empty_attempts} attempts"
+                )
             usage = data.get("usage") or {}
             return VLMResponse(
                 content=content,

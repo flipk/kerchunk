@@ -61,7 +61,10 @@ def _format_figure_section(item: VLMWorkItem, transcription: str) -> str:
 
 def _format_failed_marker(item: VLMWorkItem, reason: str) -> str:
     safe_reason = " ".join(reason.split()).replace("-->", "--")[:200]
-    return f"<!-- VLM_FAILED: page={item.page_num} item={item.item_id} reason={safe_reason} -->"
+    marker = f"<!-- VLM_FAILED: page={item.page_num} item={item.item_id} reason={safe_reason} -->"
+    if item.fallback_markdown:
+        return f"{marker}\n\n{item.fallback_markdown}"
+    return marker
 
 
 def assemble_document(
@@ -107,11 +110,24 @@ def assemble_document(
                 )
             elif item.item_id in transcriptions:
                 raw_text = transcriptions[item.item_id]
-                if item.kind == "figure":
+                sanitized = _sanitize_vlm_markdown(raw_text)
+                if not sanitized:
+                    reason = "empty_transcription"
+                    replacement = _format_failed_marker(item, reason)
+                    failed_records.append(
+                        {
+                            "page": item.page_num,
+                            "item_id": item.item_id,
+                            "kind": item.kind,
+                            "reason": reason,
+                            "image_path": str(item.image_path),
+                        }
+                    )
+                elif item.kind == "figure":
                     replacement = _format_figure_section(item, raw_text)
                     transcribed_figures += 1
                 else:
-                    replacement = _sanitize_vlm_markdown(raw_text)
+                    replacement = sanitized
             else:
                 reason = "missing_transcription"
                 replacement = _format_failed_marker(item, reason)

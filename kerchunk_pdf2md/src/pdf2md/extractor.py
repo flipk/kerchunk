@@ -52,6 +52,7 @@ class VLMWorkItem:
     section_heading: str | None = None
     surrounding_text: str = ""
     reason: str = "figure"
+    fallback_markdown: str | None = None
 
 
 @dataclass(slots=True)
@@ -276,21 +277,19 @@ def _is_complex_table(rows: list[list[str | None]]) -> bool:
 
 def _extract_tables_pdfplumber(
     plumber_page: pdfplumber.page.Page,
-) -> tuple[list[tuple[tuple[float, float, float, float], str]], bool]:
+) -> list[tuple[tuple[float, float, float, float], str, bool]]:
     tables = plumber_page.find_tables()
-    extracted: list[tuple[tuple[float, float, float, float], str]] = []
-    has_complex = False
+    extracted: list[tuple[tuple[float, float, float, float], str, bool]] = []
     for tbl in tables:
         rows = tbl.extract()
         if not rows:
             continue
-        if _is_complex_table(rows):
-            has_complex = True
+        is_complex = _is_complex_table(rows)
         gfm = _table_to_gfm(rows)
-        if gfm:
+        if gfm or is_complex:
             bbox = tuple(float(v) for v in tbl.bbox)
-            extracted.append((bbox, gfm))  # type: ignore[arg-type]
-    return extracted, has_complex
+            extracted.append((bbox, gfm, is_complex))  # type: ignore[arg-type]
+    return extracted
 
 
 def _cluster_vector_drawings(
@@ -362,8 +361,8 @@ def _render_region_png(
     bbox: tuple[float, float, float, float],
     render_dir: Path,
     *,
-    max_image_dim: int = 1600,
-    zoom: float = 3.0,
+    max_image_dim: int = 2048,
+    zoom: float = 3.5,
 ) -> tuple[str, Path]:
     render_dir.mkdir(parents=True, exist_ok=True)
     clip = pymupdf.Rect(bbox) + (-6, -6, 6, 6)
@@ -388,6 +387,59 @@ def _has_garbled_encoding(text: str) -> bool:
         return False
     bad = sum(1 for ch in text if ch == "\ufffd" or 0xE000 <= ord(ch) <= 0xF8FF)
     return (bad / len(text)) > 0.10
+
+
+_BIT_HEADER_RE = re.compile(r"^(?:\d{1,2}\s+){3,}\d{1,2}$")
+
+
+def _expand_complex_table_bbox(
+    bbox: tuple[float, float, float, float],
+    text_blocks: list[tuple[tuple[float, float, float, float], str]],
+) -> tuple[float, float, float, float]:
+    """Include an immediately-adjacent bit-number header row above a register table."""
+    expanded = bbox
+    for tb_bbox, text in text_blocks:
+        cleaned = " ".join(text.split())
+        if not _BIT_HEADER_RE.match(cleaned):
+            continue
+        gap = bbox[1] - tb_bbox[3]
+        if -4.0 <= gap <= 24.0 and tb_bbox[2] > bbox[0] and tb_bbox[0] < bbox[2]:
+            expanded = _rect_union(expanded, tb_bbox)
+    return expanded
+
+
+def _find_local_context(
+    bbox: tuple[float, float, float, float],
+    text_blocks: list[tuple[tuple[float, float, float, float], str]],
+    default_heading: str | None,
+    *,
+    max_chars: int = 300,
+) -> tuple[str | None, str]:
+    """Return (nearest_heading, local_context) immediately above bbox, stopping at the nearest heading."""
+    above = [
+        (tb_bbox, text)
+        for tb_bbox, text in text_blocks
+        if tb_bbox[3] <= bbox[1] + 6.0
+    ]
+    above.sort(key=lambda item: (item[0][1], item[0][0]))
+
+    heading = default_heading
+    selected: list[str] = []
+    for _, text in reversed(above):
+        stripped = text.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            heading = stripped.lstrip("#").strip()
+            selected.append(stripped)
+            break
+        selected.append(stripped)
+        if sum(len(s) for s in selected) >= max_chars:
+            break
+
+    selected.reverse()
+    context = " ".join(" ".join(s.split()) for s in selected)[-max_chars:]
+    return heading, context
 
 
 def _find_nearby_caption(
@@ -691,7 +743,7 @@ def extract_pdf(
     max_pages: int | None = None,
     page_range: str | None = None,
     batch_size: int = 50,
-    max_image_dim: int = 1600,
+    max_image_dim: int = 2048,
     render_dir: str | Path | None = None,
     on_page: Callable[[int, int], None] | None = None,
 ) -> DocumentExtraction:
@@ -756,8 +808,8 @@ def extract_pdf(
                             on_page(processed_so_far, total_to_process)
                         continue
 
-                    tables, has_complex_table = _extract_tables_pdfplumber(plumber_page)
-                    table_bboxes = [tb for tb, _ in tables]
+                    tables = _extract_tables_pdfplumber(plumber_page)
+                    table_bboxes = [tb for tb, _, _ in tables]
 
                     text_blocks, page_heading = _extract_page_text_blocks(
                         page,
@@ -807,8 +859,6 @@ def extract_pdf(
                             escalation_reason = "scanned_or_diagram_page"
                         elif _has_garbled_encoding(plain_text):
                             escalation_reason = "garbled_encoding"
-                        elif has_complex_table:
-                            escalation_reason = "complex_table"
 
                         if escalation_reason is not None:
                             item_id, img_path = _render_region_png(
@@ -847,12 +897,20 @@ def extract_pdf(
                     elements: list[tuple[float, float, str]] = []
                     for bbox, text in text_blocks:
                         elements.append((bbox[1], bbox[0], text))
-                    for bbox, gfm in tables:
-                        elements.append((bbox[1], bbox[0], gfm))
+                    complex_table_regions: list[tuple[tuple[float, float, float, float], str, str | None]] = []
+                    for bbox, gfm, is_complex in tables:
+                        if mode == "hybrid" and is_complex:
+                            crop_bbox = _expand_complex_table_bbox(bbox, text_blocks)
+                            complex_table_regions.append((crop_bbox, "complex_table", gfm or None))
+                        elif gfm:
+                            elements.append((bbox[1], bbox[0], gfm))
 
                     page_vlm_items: list[VLMWorkItem] = []
                     if mode == "hybrid":
-                        for bbox, reason in figure_regions:
+                        all_region_specs: list[tuple[tuple[float, float, float, float], str, str | None]] = [
+                            (bbox, reason, None) for bbox, reason in figure_regions
+                        ] + complex_table_regions
+                        for bbox, reason, fallback_md in all_region_specs:
                             item_id, img_path = _render_region_png(
                                 page,
                                 bbox,
@@ -860,6 +918,9 @@ def extract_pdf(
                                 max_image_dim=max_image_dim,
                             )
                             caption = _find_nearby_caption(bbox, text_blocks)
+                            local_heading, local_context = _find_local_context(
+                                bbox, text_blocks, current_heading
+                            )
                             item = VLMWorkItem(
                                 item_id=item_id,
                                 kind="figure",
@@ -867,9 +928,10 @@ def extract_pdf(
                                 bbox=bbox,
                                 image_path=img_path,
                                 caption=caption,
-                                section_heading=current_heading,
-                                surrounding_text=plain_text[:400],
+                                section_heading=local_heading,
+                                surrounding_text=local_context,
                                 reason=reason,
+                                fallback_markdown=fallback_md,
                             )
                             page_vlm_items.append(item)
                             all_vlm_items.append(item)

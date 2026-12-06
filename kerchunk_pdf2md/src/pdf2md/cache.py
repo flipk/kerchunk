@@ -66,7 +66,7 @@ class VLMCache:
             return None
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            return VLMCacheEntry(
+            entry = VLMCacheEntry(
                 cache_key=str(data["cache_key"]),
                 content=str(data["content"]),
                 model=str(data["model"]),
@@ -77,11 +77,17 @@ class VLMCache:
                 prompt_tokens=data.get("prompt_tokens"),
                 completion_tokens=data.get("completion_tokens"),
             )
+            if not entry.content.strip():
+                logger.warning("Ignoring empty cache entry %s", path)
+                return None
+            return entry
         except (OSError, KeyError, TypeError, ValueError) as exc:
             logger.warning("Ignoring corrupt cache entry %s: %s", path, exc)
             return None
 
     def put(self, entry: VLMCacheEntry) -> Path:
+        if not entry.content.strip():
+            raise ValueError(f"Refusing to cache empty VLM transcription for {entry.cache_key}")
         self.vlm_dir.mkdir(parents=True, exist_ok=True)
         target = self._entry_path(entry.cache_key)
         payload = json.dumps(asdict(entry), indent=2, ensure_ascii=False)
