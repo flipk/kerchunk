@@ -1,9 +1,9 @@
-"""Configuration resolution for pdf2md.
+"""Configuration resolution for pdf2md and png2md.
 
 Precedence (highest to lowest):
   1. CLI flags
-  2. Environment variables (PDF2MD_*)
-  3. Selected profile in pdf2md.toml
+  2. Environment variables (PDF2MD_* / KERCHUNK_*)
+  3. Selected profile in kerchunk.toml ([profiles.<name>.vlm] with [profiles.<name>] fallback)
   4. Built-in defaults
 """
 
@@ -27,6 +27,7 @@ DEFAULTS: dict[str, Any] = {
     "api_key": "ollama",
     "workers": 1,
     "timeout_sec": 240.0,
+    "max_retries": 4,
     "max_tokens": 8192,
     "temperature": 0.2,
     "presence_penalty": 0.2,
@@ -38,8 +39,8 @@ DEFAULTS: dict[str, Any] = {
 }
 
 DEFAULT_CONFIG_LOCATIONS = (
-    Path("pdf2md.toml"),
-    Path.home() / ".config" / "pdf2md" / "config.toml",
+    Path("kerchunk.toml"),
+    Path.home() / ".config" / "kerchunk" / "kerchunk.toml",
 )
 
 
@@ -56,6 +57,7 @@ class VLMConfig:
     max_image_dim: int
     unload_after_ollama: bool
     verify_ssl: bool
+    max_retries: int = 4
     max_tokens: int = 8192
     temperature: float = 0.2
     presence_penalty: float = 0.2
@@ -96,16 +98,27 @@ def _parse_float(value: Any, name: str, *, minimum: float = 1.0) -> float:
     return parsed
 
 
-def _discover_config_path(explicit_path: str | Path | None) -> Path | None:
+def _discover_config_path(
+    explicit_path: str | Path | None,
+    env: Mapping[str, str],
+) -> Path | None:
     if explicit_path is not None:
         path = Path(explicit_path).expanduser()
         if not path.is_file():
             raise ConfigError(f"Config file not found: {path}")
-        return path
+        return path.resolve()
+
+    env_path = env.get("KERCHUNK_CONFIG", "").strip()
+    if env_path:
+        path = Path(env_path).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"Config file from KERCHUNK_CONFIG not found: {path}")
+        return path.resolve()
 
     for candidate in DEFAULT_CONFIG_LOCATIONS:
-        if candidate.is_file():
-            return candidate
+        resolved = candidate.expanduser().resolve()
+        if resolved.is_file():
+            return resolved
     return None
 
 
@@ -145,23 +158,34 @@ def load_config(
     environ = os.environ if env is None else env
     cli = dict(cli_overrides or {})
 
-    resolved_config_path = _discover_config_path(config_path)
+    resolved_config_path = _discover_config_path(config_path, environ)
     toml_data: dict[str, Any] = _load_toml(resolved_config_path) if resolved_config_path else {}
 
     profiles_table = toml_data.get("profiles", {})
     if profiles_table and not isinstance(profiles_table, dict):
         raise ConfigError("'profiles' in config file must be a TOML table")
 
-    explicit_profile = profile or environ.get("PDF2MD_PROFILE")
+    explicit_profile = (
+        profile
+        or environ.get("PDF2MD_PROFILE", "").strip()
+        or environ.get("KERCHUNK_PROFILE", "").strip()
+        or None
+    )
     selected_profile = explicit_profile or toml_data.get("default_profile") or DEFAULTS["profile"]
 
     profile_values: dict[str, Any] = {}
+    vlm_values: dict[str, Any] = {}
     if profiles_table:
         if selected_profile in profiles_table:
             raw_profile = profiles_table[selected_profile]
             if not isinstance(raw_profile, dict):
                 raise ConfigError(f"Profile {selected_profile!r} must be a TOML table")
             profile_values = dict(raw_profile)
+            raw_vlm = profile_values.get("vlm", {})
+            if raw_vlm is not None:
+                if not isinstance(raw_vlm, dict):
+                    raise ConfigError(f"'[profiles.{selected_profile}.vlm]' must be a TOML table")
+                vlm_values = dict(raw_vlm)
         elif explicit_profile is not None or resolved_config_path is not None:
             available = ", ".join(sorted(profiles_table.keys())) or "(none)"
             raise ConfigError(
@@ -174,6 +198,8 @@ def load_config(
             return cli[key]
         if env_var and env_var in environ and environ[env_var] != "":
             return environ[env_var]
+        if key in vlm_values and vlm_values[key] is not None:
+            return vlm_values[key]
         if key in profile_values and profile_values[key] is not None:
             return profile_values[key]
         return DEFAULTS[key]
@@ -191,6 +217,7 @@ def load_config(
 
     workers = _parse_int(pick("workers", "PDF2MD_WORKERS"), "workers", minimum=1)
     timeout_sec = _parse_float(pick("timeout_sec", "PDF2MD_TIMEOUT_SEC"), "timeout_sec", minimum=1.0)
+    max_retries = _parse_int(pick("max_retries", "PDF2MD_MAX_RETRIES"), "max_retries", minimum=0)
     max_tokens = _parse_int(pick("max_tokens", "PDF2MD_MAX_TOKENS"), "max_tokens", minimum=1)
     temperature = _parse_float(pick("temperature", "PDF2MD_TEMPERATURE"), "temperature", minimum=0.0)
     presence_penalty = _parse_float(
@@ -220,6 +247,7 @@ def load_config(
         api_key=api_key,
         workers=workers,
         timeout_sec=timeout_sec,
+        max_retries=max_retries,
         max_tokens=max_tokens,
         temperature=temperature,
         presence_penalty=presence_penalty,

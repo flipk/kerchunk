@@ -32,7 +32,8 @@ class InferenceClient:
         self.cfg = cfg
         # Reuse a single pooled HTTP client across calls; 120s accommodates local
         # inference servers that may cold-load models on the first request.
-        self._http = httpx.Client(timeout=120.0)
+        verify: bool | str = cfg.ca_bundle if cfg.ca_bundle else cfg.verify_ssl
+        self._http = httpx.Client(timeout=120.0, verify=verify)
 
     def embed(self, texts: list[str]) -> list[list[float]]:
         """Return one embedding vector per input string, preserving input order."""

@@ -1,8 +1,9 @@
-"""Command-line interface for querying a `.kerchunk/` database directly.
+"""Command-line interface for querying and scanning a `.kerchunk/` database directly.
 
 Mirrors the MCP server tools (`search_code`, `search_docs`, `code_research`,
 `doc_research`, `index_status`) in read-only mode without starting a background
-watcher or modifying the repository.
+watcher, and provides `scan` to populate or update the `.kerchunk/` databases
+from the command line with live progress reporting.
 """
 
 from __future__ import annotations
@@ -17,17 +18,29 @@ from typing import Sequence
 import duckdb
 
 from .client import InferenceClient
-from .config import Config
+from .config import Config, ConfigError
 from .db import DocVectorStore, VectorStore
 from .query import format_code_hits, format_doc_hits, search_code_hits, search_doc_hits
 from .research import CodeResearcher, DocResearcher
 from .telemetry import TimingContext, format_timing_footer
+from .watcher import RepoIndexer, ScanProgress
 
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kerchunk-cli",
         description="Semantic search and multi-hop research over a .kerchunk/ database.",
+    )
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=None,
+        help="Path to kerchunk.toml (default: KERCHUNK_CONFIG, ./kerchunk.toml, or ~/.config/kerchunk/kerchunk.toml).",
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="Named profile from kerchunk.toml (default: KERCHUNK_PROFILE or default_profile).",
     )
     parser.add_argument(
         "--root",
@@ -45,7 +58,7 @@ def _build_parser() -> argparse.ArgumentParser:
         "--json",
         dest="as_json",
         action="store_true",
-        help="Output structured JSON (supported by search-code, search-docs, and status).",
+        help="Output structured JSON (supported by scan, search-code, search-docs, and status).",
     )
     parser.add_argument(
         "--timing",
@@ -106,6 +119,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Show indexed file/chunk counts and active model configuration.",
     )
 
+    # scan
+    subparsers.add_parser(
+        "scan",
+        aliases=["index"],
+        help="Scan the repository and populate/update the .kerchunk/ databases with progress output.",
+    )
+
     return parser
 
 
@@ -139,12 +159,24 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
         stream=sys.stderr,
     )
 
-    cfg = Config.from_env(cwd=args.root, read_only=True, db_dir=args.db_dir)
+    is_write_command = args.command in {"scan", "index"}
+
+    try:
+        cfg = Config.from_env(
+            cwd=args.root,
+            read_only=not is_write_command,
+            db_dir=args.db_dir,
+            config_path=args.config,
+            profile=args.profile,
+        )
+    except ConfigError as exc:
+        print(f"Configuration error: {exc}", file=sys.stderr)
+        return 2
     include_timing = args.timing or cfg.include_timing
 
     if args.command in {"code-research", "doc-research"} and not cfg.chat_model:
         print(
-            f"Error: '{args.command}' requires KERCHUNK_CHAT_MODEL to be configured.",
+            f"Error: '{args.command}' requires a chat model (configure [profiles.{cfg.profile}.chat] or KERCHUNK_CHAT_MODEL).",
             file=sys.stderr,
         )
         return 2
@@ -155,6 +187,95 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     active_db_path: Path = cfg.db_path
 
     try:
+        if args.command in {"scan", "index"}:
+            active_db_path = cfg.db_path
+            store = VectorStore(cfg.db_path, read_only=False)
+            active_db_path = cfg.doc_db_path
+            doc_store = DocVectorStore(cfg.doc_db_path, read_only=False)
+            client = InferenceClient(cfg)
+            indexer = RepoIndexer(cfg, store, client, doc_store=doc_store)
+
+            def _on_progress(progress: ScanProgress) -> None:
+                if progress.phase == "discovered":
+                    pruned = progress.pruned_code + progress.pruned_doc
+                    print(
+                        f"Discovered {progress.code_total} code files and "
+                        f"{progress.doc_total} doc files (pruned {pruned} stale)",
+                        flush=True,
+                    )
+                    return
+
+                width = len(str(progress.total)) if progress.total > 0 else 1
+                pct = (progress.current * 100) // progress.total if progress.total > 0 else 100
+                if progress.status == "indexed":
+                    noun = "chunk" if progress.chunks == 1 else "chunks"
+                    detail = f"({progress.chunks} {noun})"
+                elif progress.status == "skipped":
+                    detail = "(unchanged)"
+                else:
+                    detail = f"({progress.error or 'error'})"
+                print(
+                    f"[{progress.current:>{width}}/{progress.total}] ({pct:3d}%) "
+                    f"[{progress.kind:<4}] {progress.status:<7} {progress.path} {detail}",
+                    flush=True,
+                )
+
+            if not args.as_json:
+                print(f"Scanning {cfg.root_dir} ...", flush=True)
+
+            summary = indexer.scan_once(
+                progress_callback=None if args.as_json else _on_progress
+            )
+            code_stats = store.stats()
+            doc_stats = doc_store.stats()
+
+            if args.as_json:
+                payload = {
+                    "root_dir": str(cfg.root_dir),
+                    "db_path": str(cfg.db_path),
+                    "doc_db_path": str(cfg.doc_db_path),
+                    "elapsed_s": round(summary.elapsed_s, 3),
+                    "code": {
+                        "total_files": summary.code_files_total,
+                        "indexed_files": summary.code_files_indexed,
+                        "skipped_files": summary.code_files_skipped,
+                        "pruned_files": summary.code_files_pruned,
+                        "errors": summary.code_errors,
+                        "chunks_indexed": summary.code_chunks_indexed,
+                        "db_files": code_stats["indexed_files"],
+                        "db_chunks": code_stats["total_chunks"],
+                    },
+                    "docs": {
+                        "total_files": summary.doc_files_total,
+                        "indexed_files": summary.doc_files_indexed,
+                        "skipped_files": summary.doc_files_skipped,
+                        "pruned_files": summary.doc_files_pruned,
+                        "errors": summary.doc_errors,
+                        "chunks_indexed": summary.doc_chunks_indexed,
+                        "db_files": doc_stats["indexed_files"],
+                        "db_chunks": doc_stats["total_chunks"],
+                    },
+                }
+                print(json.dumps(payload, indent=2))
+            else:
+                print(f"\nScan complete in {summary.elapsed_s:.2f}s:", flush=True)
+                print(
+                    f"  Code: {summary.code_files_total} files "
+                    f"({summary.code_files_indexed} indexed, {summary.code_files_skipped} unchanged, "
+                    f"{summary.code_files_pruned} pruned, {summary.code_errors} errors), "
+                    f"{code_stats['total_chunks']} total chunks",
+                    flush=True,
+                )
+                print(
+                    f"  Docs: {summary.doc_files_total} files "
+                    f"({summary.doc_files_indexed} indexed, {summary.doc_files_skipped} unchanged, "
+                    f"{summary.doc_files_pruned} pruned, {summary.doc_errors} errors), "
+                    f"{doc_stats['total_chunks']} total chunks",
+                    flush=True,
+                )
+
+            return 1 if (summary.code_errors + summary.doc_errors) > 0 else 0
+
         if args.command == "status":
             code_stats: dict[str, int] | None = None
             doc_stats: dict[str, int] | None = None
@@ -183,6 +304,8 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 "root_dir": str(cfg.root_dir),
                 "db_path": str(cfg.db_path),
                 "doc_db_path": str(cfg.doc_db_path),
+                "profile": cfg.profile,
+                "config_path": str(cfg.config_path) if cfg.config_path else None,
                 "embed_model": cfg.embed_model,
                 "rerank_model": cfg.rerank_model,
                 "chat_model": cfg.chat_model,
@@ -191,6 +314,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
                 print(json.dumps(payload, indent=2))
             else:
                 print(f"Root dir:     {payload['root_dir']}")
+                print(f"Profile:      {payload['profile']}")
+                if payload["config_path"]:
+                    print(f"Config file:  {payload['config_path']}")
                 print(
                     f"Code index:   {payload['indexed_files']} files, "
                     f"{payload['total_chunks']} chunks ({payload['db_path']})"
@@ -309,6 +435,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
 
         parser.error(f"Unknown command: {args.command}")
         return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
     except FileNotFoundError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

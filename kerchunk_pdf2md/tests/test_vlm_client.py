@@ -111,3 +111,24 @@ def test_transcribe_retries_on_503() -> None:
         assert resp.content == "transcribed"
         assert attempts == 3
     http_client.close()
+
+
+def test_vlm_client_uses_config_max_retries() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        return httpx.Response(503, text="busy")
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    with VLMClient(_make_config(max_retries=1), client=http_client, backoff_base_sec=0.0) as client:
+        assert client.max_retries == 1
+        with pytest.raises(VLMError, match="2 attempts"):
+            client.transcribe_image(
+                _make_probe_png(),
+                system_prompt="sys",
+                user_prompt="usr",
+            )
+    http_client.close()
+    assert attempts == 2

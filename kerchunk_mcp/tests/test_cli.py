@@ -206,3 +206,53 @@ def test_lock_conflict_exits_cleanly(
             locker.wait(timeout=5)
         except subprocess.TimeoutExpired:
             locker.kill()
+
+
+def test_scan_populates_databases_and_reports_progress(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "src" / "app.py").write_text(
+        "def greet(name: str) -> str:\n    return f'hello {name}'\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "docs" / "guide.md").write_text(
+        "# Guide\n\n## Setup\n\nRun kerchunk-cli scan to index the repository.\n",
+        encoding="utf-8",
+    )
+
+    with patch("kerchunk.cli.InferenceClient", _FakeClient):
+        rc = run_cli(["--root", str(tmp_path), "scan"])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert f"Scanning {tmp_path.resolve()} ..." in out
+    assert "Discovered 1 code files and 1 doc files (pruned 0 stale)" in out
+    assert "[1/2] ( 50%) [code] indexed src/app.py" in out
+    assert "[2/2] (100%) [doc ] indexed docs/guide.md" in out
+    assert "Scan complete in " in out
+    assert (tmp_path / ".kerchunk" / "index.duckdb").exists()
+    assert (tmp_path / ".kerchunk" / "docs.duckdb").exists()
+
+    # Re-running scan should skip unchanged files.
+    with patch("kerchunk.cli.InferenceClient", _FakeClient):
+        rc_again = run_cli(["--root", str(tmp_path), "index"])
+
+    assert rc_again == 0
+    out_again = capsys.readouterr().out
+    assert "[1/2] ( 50%) [code] skipped src/app.py (unchanged)" in out_again
+    assert "[2/2] (100%) [doc ] skipped docs/guide.md (unchanged)" in out_again
+
+    # Deleting a file should prune it on the next scan.
+    (tmp_path / "docs" / "guide.md").unlink()
+    with patch("kerchunk.cli.InferenceClient", _FakeClient):
+        rc_prune = run_cli(["--root", str(tmp_path), "--json", "scan"])
+
+    assert rc_prune == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["code"]["total_files"] == 1
+    assert payload["code"]["skipped_files"] == 1
+    assert payload["docs"]["total_files"] == 0
+    assert payload["docs"]["pruned_files"] == 1
+    assert payload["docs"]["db_files"] == 0

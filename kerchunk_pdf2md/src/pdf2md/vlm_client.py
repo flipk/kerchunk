@@ -114,12 +114,12 @@ class VLMClient:
         self,
         config: VLMConfig,
         *,
-        max_retries: int = 4,
+        max_retries: int | None = None,
         backoff_base_sec: float = 1.0,
         client: httpx.Client | None = None,
     ) -> None:
         self.config = config
-        self.max_retries = max_retries
+        self.max_retries = config.max_retries if max_retries is None else max_retries
         self.backoff_base_sec = backoff_base_sec
         self._owns_client = client is None
 

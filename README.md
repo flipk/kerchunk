@@ -77,31 +77,40 @@ pip install -e "./kerchunk_pdf2md[dev]"
 
 ### Standalone CLI (`kerchunk-cli`)
 
-`kerchunk_mcp` also installs `kerchunk-cli`, a read-only command-line interface for querying an existing `.kerchunk/` database directly without starting the MCP server or background file watcher. It uses the same `KERCHUNK_*` environment variables as the MCP server.
+`kerchunk_mcp` also installs `kerchunk-cli`, a command-line interface for scanning/indexing a repository into `.kerchunk/` and querying an existing `.kerchunk/` database directly without starting the MCP server or background file watcher. It uses the same `kerchunk.toml` configuration (and `KERCHUNK_*` environment variable overrides) as the MCP server.
 
 #### Subcommands
 
 | Subcommand | Description | Options |
 | --- | --- | --- |
+| `scan` *(alias: `index`)* | Perform a foreground initial or incremental scan of the repository, populating/updating `.kerchunk/` and printing live progress to `stdout`. | *(none)* |
 | `search-code <query>` | Hybrid semantic + lexical AST-aware code search. | `--limit N` (default: `8`), `--language LANG`, `--path-prefix PREFIX` |
 | `search-docs <query>` | Hybrid semantic + lexical Markdown documentation search. | `--limit N` (default: `8`), `--path-prefix PREFIX`, `--section SUBSTR` |
-| `code-research <question>` | Multi-hop architectural code research (requires `KERCHUNK_CHAT_MODEL`). | `--max-hops N` (default: `2`), `--language LANG`, `--path-prefix PREFIX` |
-| `doc-research <question>` | Multi-hop technical documentation research (requires `KERCHUNK_CHAT_MODEL`). | `--max-hops N` (default: `2`), `--path-prefix PREFIX` |
+| `code-research <question>` | Multi-hop architectural code research (requires a configured chat model). | `--max-hops N` (default: `2`), `--language LANG`, `--path-prefix PREFIX` |
+| `doc-research <question>` | Multi-hop technical documentation research (requires a configured chat model). | `--max-hops N` (default: `2`), `--path-prefix PREFIX` |
 | `status` | Show indexed file/chunk counts, database paths, and active model configuration. | *(none)* |
 
 #### Global Options
 
 | Option | Description |
 | --- | --- |
+| `--config PATH` | Explicit path to `kerchunk.toml` (default: `KERCHUNK_CONFIG`, `<root>/kerchunk.toml`, `./kerchunk.toml`, or `~/.config/kerchunk/kerchunk.toml`). |
+| `--profile NAME` | Named profile from `kerchunk.toml` (default: `KERCHUNK_PROFILE` or `default_profile`). |
 | `--root PATH` | Repository root directory containing `.kerchunk/` (default: `KERCHUNK_ROOT_DIR` or current working directory). |
 | `--db-dir PATH` | Explicit path to a `.kerchunk/` directory (overrides `--root` for database lookup). |
-| `--json` | Output structured JSON (supported by `search-code`, `search-docs`, and `status`). |
+| `--json` | Output structured JSON (supported by `scan`, `search-code`, `search-docs`, and `status`). |
 | `--timing` | Append a timing breakdown footer to text output. |
 | `-v, --verbose` | Enable debug logging to `stderr`. |
 
 #### Examples
 
 ```bash
+# Run an initial (or incremental) scan of the current repository with live progress
+kerchunk-cli scan
+
+# Scan a specific repository root
+kerchunk-cli --root /path/to/repo scan
+
 # Check index counts and active model configuration
 kerchunk-cli status
 
@@ -115,7 +124,7 @@ kerchunk-cli --json search-docs "reset value" --section "Registers"
 kerchunk-cli --root /path/to/repo code-research "How does incremental re-indexing work?"
 ```
 
-> **Note:** Because DuckDB holds a lock while the `kerchunk` MCP server is open in write mode, stop any running `kerchunk` MCP server for the target repository before querying it with `kerchunk-cli`.
+> **Note:** `kerchunk-cli` and the `kerchunk` MCP server share the same DuckDB database lock and cannot run against the same repository at the same time. Stop any running `kerchunk` MCP server for the target repository before scanning or querying with `kerchunk-cli` (and wait for `kerchunk-cli scan` to finish before starting the MCP server).
 
 ### Model Requirements
 
@@ -123,14 +132,28 @@ kerchunk-cli --root /path/to/repo code-research "How does incremental re-indexin
 - *(Optional)* An OpenAI-compatible **reranker** endpoint for improved search ranking.
 - *(Optional)* An OpenAI-compatible **chat** endpoint (e.g., Gemini, OpenAI, or a local LLM) to enable `code_research` and `doc_research`.
 
-### Configuration
+### Configuration (`kerchunk.toml`)
 
-`kerchunk` is configured via environment variables:
+All four tools (`kerchunk`, `kerchunk-cli`, `pdf2md`, and `png2md`) share a single unified `kerchunk.toml` configuration file with named profiles (such as `home` and `work`).
+
+**Precedence (highest to lowest):**
+`CLI flags > Environment variables (KERCHUNK_* / PDF2MD_*) > Selected profile in kerchunk.toml > Built-in defaults`
+
+**Discovery order:**
+1. `--config PATH` or `KERCHUNK_CONFIG`
+2. `<root>/kerchunk.toml` or `./kerchunk.toml`
+3. `~/.config/kerchunk/kerchunk.toml`
+
+Copy `sample_kerchunk_toml.txt` to `kerchunk.toml` (or `~/.config/kerchunk/kerchunk.toml`) and customize your `home` and `work` profiles. API keys support `env:VAR_NAME` indirection so secrets never need to be stored in plaintext.
+
+Environment variables can still override any `kerchunk.toml` setting:
 
 | Variable | Default | Description |
 | --- | --- | --- |
+| `KERCHUNK_CONFIG` | *(auto-discovered)* | Explicit path to `kerchunk.toml`. |
+| `KERCHUNK_PROFILE` | `default_profile` / `home` | Named profile to select from `kerchunk.toml`. |
 | `KERCHUNK_BASE_URL` | `http://localhost:8000/v1` | Fallback base URL for embed, rerank, and chat endpoints. |
-| `KERCHUNK_API_KEY` | `not-needed` | Fallback API key for all endpoints. |
+| `KERCHUNK_API_KEY` | `not-needed` | Fallback API key for all endpoints (supports `env:VAR_NAME`). |
 | `KERCHUNK_EMBED_URL` | `KERCHUNK_BASE_URL` | Embedding API base URL. |
 | `KERCHUNK_EMBED_MODEL` | `qwen3-embedding:4b` | Embedding model name. |
 | `KERCHUNK_EMBED_API_KEY` | `KERCHUNK_API_KEY` | API key for the embedding endpoint. |
@@ -140,6 +163,8 @@ kerchunk-cli --root /path/to/repo code-research "How does incremental re-indexin
 | `KERCHUNK_CHAT_URL` | `KERCHUNK_BASE_URL` | Chat API base URL for `code_research` and `doc_research`. |
 | `KERCHUNK_CHAT_MODEL` | *(disabled)* | Chat model name. Leave unset to disable `code_research` and `doc_research`. |
 | `KERCHUNK_CHAT_API_KEY` | `KERCHUNK_API_KEY` | API key for the chat endpoint. |
+| `KERCHUNK_VERIFY_SSL` | `true` | Enable/disable TLS certificate verification. |
+| `KERCHUNK_CA_BUNDLE` | *(none)* | Custom CA bundle PEM file path for internal TLS. |
 | `KERCHUNK_LOG_FILE` | `false` | Set to `true`/`1`/`yes`/`on` to also write logs to `.kerchunk/kerchunk.log`. |
 | `KERCHUNK_INCLUDE_TIMING` | `false` | Set to `true`/`1`/`yes`/`on` to append a compact one-line timing footer to search and research tool responses. |
 | `KERCHUNK_MAX_CHUNK_CHARS` | `2400` | Maximum character size per AST code chunk. |
@@ -162,18 +187,19 @@ Edits to `.gitignore`, `.kerchunkignore`, or `.kerchunk/ignore` are detected aut
 
 ### Custom / Airgapped TLS Certificates
 
-`kerchunk` uses `httpx` for API requests, which defaults to `certifi`'s bundled CA certificates rather than the system trust store. On an airgapped or internal network with locally installed CA certificates, set `SSL_CERT_FILE` (or `SSL_CERT_DIR`) in the `environment` block of your `opencode.json` (or in your shell environment) to point to your system CA bundle or custom PEM file:
+`kerchunk`, `kerchunk-cli`, `pdf2md`, and `png2md` all use `httpx` for API requests. On an airgapped or internal network with locally installed CA certificates, set `ca_bundle` in your `[profiles.work]` section of `kerchunk.toml` (or set `KERCHUNK_CA_BUNDLE` / `PDF2MD_CA_BUNDLE` / `SSL_CERT_FILE`):
 
-- **Debian / Ubuntu:** `SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt`
-- **RHEL / Fedora / CentOS:** `SSL_CERT_FILE=/etc/pki/tls/certs/ca-bundle.crt`
-- **Custom CA bundle:** `SSL_CERT_FILE=/path/to/custom-ca-bundle.pem`
+- **Debian / Ubuntu:** `ca_bundle = "/etc/ssl/certs/ca-certificates.crt"`
+- **RHEL / Fedora / CentOS:** `ca_bundle = "/etc/pki/tls/certs/ca-bundle.crt"`
+- **Custom CA bundle:** `ca_bundle = "/path/to/custom-ca-bundle.pem"`
 
-### Sample OpenCode Integration Files
+### Sample Configuration & OpenCode Integration Files
 
-`kerchunk_mcp/` includes two sample files to help you integrate `kerchunk` with OpenCode:
+The repository root includes sample files to get started quickly:
 
-- **`kerchunk_mcp/sample_opencode_json.txt`** — A ready-to-adapt `opencode.json` configuration showing how to register `kerchunk` as a local MCP server in OpenCode, with example environment variables for local embedding/reranker services and a Gemini chat model. Copy its contents into your project's `opencode.json` and update the command path, model names, and API keys as needed.
-- **`kerchunk_mcp/sample_AGENTS_md.md`** — A recommended snippet to add to your project's `AGENTS.md`. It guides coding agents on when to use `kerchunk_code_research` vs. `kerchunk_search_code` and `kerchunk_doc_research` vs. `kerchunk_search_docs`, how to use returned line-range citations for narrow file reads, and when to fall back to `grep`/`glob`.
+- **`sample_kerchunk_toml.txt`** — Unified `kerchunk.toml` template with `[kerchunk]` settings and `home`/`work` profiles covering `embed`, `rerank`, `chat`, and `vlm`. Copy to `kerchunk.toml` or `~/.config/kerchunk/kerchunk.toml`.
+- **`sample_opencode_json.txt`** — Minimal `opencode.json` showing how to register `kerchunk` as a local MCP server in OpenCode using `kerchunk.toml` and `KERCHUNK_PROFILE`.
+- **`sample_AGENTS_md.md`** — A recommended snippet to add to your project's `AGENTS.md`. It guides coding agents on when to use `kerchunk_code_research` vs. `kerchunk_search_code` and `kerchunk_doc_research` vs. `kerchunk_search_docs`, how to use returned line-range citations for narrow file reads, and when to fall back to `grep`/`glob`.
 
 ---
 
@@ -189,7 +215,7 @@ Edits to `.gitignore`, `.kerchunkignore`, or `.kerchunk/ignore` are detected aut
 - **Content-Addressed SHA-256 Disk Cache:** Every VLM request is keyed by `SHA-256(image_bytes + prompt_version + doc_type + model_id + kind)`. Interrupted runs on massive manuals resume instantly, repeated diagrams deduplicate automatically, and switching models or prompt versions never causes stale cache collisions.
 - **Verbatim Hardware-Engineering Transcription:** Includes specialized `hardware` and `general` prompt profiles. In `hardware` mode, the VLM is instructed to transcribe register maps, bitfields, bus widths, signal names, clock trees, reset values, access types (`R/W`, `RO`, `W1C`), active-low/high polarity, and timing constraints verbatim—never paraphrasing or summarizing.
 - **Chunker-Native, Self-Contained Output:** Emits pure UTF-8 Markdown with normalized heading hierarchies, top-level GFM pipe tables (never trapped inside blockquotes), zero external image links, and a companion `.manifest.json` audit report.
-- **Transportable Home & Enterprise Profiles:** Switch seamlessly between a local Ollama instance (`workers = 1`) and an internal corporate OpenAI-compatible cluster (`workers = 8+`, custom CA bundles, `env:` secret indirection) via `pdf2md.toml`.
+- **Transportable Home & Enterprise Profiles:** Switch seamlessly between a local Ollama instance and an internal corporate OpenAI-compatible cluster (custom CA bundles, `env:` secret indirection) via `kerchunk.toml`.
 
 ### How It Works
 
@@ -232,7 +258,7 @@ Phase 3: Markdown & Manifest Assembly (CPU)
 Copy the example config and edit it for your Vision LLM endpoint:
 
 ```bash
-cp kerchunk_pdf2md/pdf2md.toml.example pdf2md.toml
+cp sample_kerchunk_toml.txt kerchunk.toml
 ```
 
 #### 2. Verify Connectivity & Vision Support
@@ -271,42 +297,16 @@ Once converted, drop the resulting `.md` files into your repository so `kerchunk
 
 ### Configuration
 
-`pdf2md` resolves settings in strict precedence order:
+`pdf2md` and `png2md` resolve VLM settings from `[profiles.<name>.vlm]` (inheriting `base_url`, `api_key`, `verify_ssl`, and `ca_bundle` from `[profiles.<name>]`) in `kerchunk.toml`:
 
-**CLI flags > Environment variables (`PDF2MD_*`) > Selected profile in `pdf2md.toml` > Built-in defaults**
+**CLI flags > Environment variables (`PDF2MD_*` / `KERCHUNK_*`) > Selected profile in `kerchunk.toml` > Built-in defaults**
 
-Config files are discovered automatically at `./pdf2md.toml` or `~/.config/pdf2md/config.toml` (or explicitly via `--config`).
-
-#### Example `pdf2md.toml`
-
-```toml
-default_profile = "home"
-
-[profiles.home]
-base_url = "http://localhost:11434/v1"
-model = "qwen3.8:27b"
-api_key = "ollama"
-workers = 1
-timeout_sec = 240
-max_image_dim = 1600
-unload_after_ollama = true    # Frees GPU VRAM after Phase 2 via Ollama keep_alive=0
-verify_ssl = true
-
-[profiles.work]
-base_url = "https://llm.internal.corp/v1"
-model = "nemotron-3-550B"
-api_key = "env:WORK_LLM_API_KEY"
-workers = 8
-timeout_sec = 180
-max_image_dim = 2048
-unload_after_ollama = false
-verify_ssl = true
-# ca_bundle = "/etc/ssl/certs/corp-root-ca.pem"
-```
+Config files are discovered automatically at `./kerchunk.toml` or `~/.config/kerchunk/kerchunk.toml` (or explicitly via `--config` / `KERCHUNK_CONFIG`). See `sample_kerchunk_toml.txt` for a complete example.
 
 #### Environment Variables
 
-- `PDF2MD_PROFILE`
+- `KERCHUNK_CONFIG`
+- `PDF2MD_PROFILE` / `KERCHUNK_PROFILE`
 - `PDF2MD_BASE_URL`
 - `PDF2MD_MODEL`
 - `PDF2MD_API_KEY`
@@ -322,8 +322,8 @@ verify_ssl = true
 | `--batch` | Process all `*.pdf` files in the input directory |
 | `--mode {hybrid,vlm-all,text-only}` | Conversion strategy (default: `hybrid`) |
 | `--doc-type {hardware,general}` | VLM prompt profile (default: `hardware`) |
-| `--profile NAME` | Named profile from `pdf2md.toml` |
-| `--config PATH` | Explicit path to `pdf2md.toml` |
+| `--profile NAME` | Named profile from `kerchunk.toml` |
+| `--config PATH` | Explicit path to `kerchunk.toml` |
 | `--base-url URL` | Override OpenAI-compatible VLM base URL |
 | `--model NAME` | Override VLM model name |
 | `--api-key KEY` | Override VLM API key |
@@ -350,20 +350,20 @@ For each input `manual.pdf`, `pdf2md` writes two files to `--output-dir`:
 
 ### Standalone Image Transcription (`png2md`)
 
-`kerchunk_pdf2md` also installs `png2md`, a standalone CLI tool for transcribing a single PNG image (such as an isolated schematic, register bitfield diagram, or scanned page) directly into sanitized Markdown using `pdf2md`'s Vision LLM pipeline, prompt profiles, and `pdf2md.toml` configuration (including automatic Ollama VRAM unloading when `unload_after_ollama = true`).
+`kerchunk_pdf2md` also installs `png2md`, a standalone CLI tool for transcribing a single PNG image (such as an isolated schematic, register bitfield diagram, or scanned page) directly into sanitized Markdown using `pdf2md`'s Vision LLM pipeline, prompt profiles, and `kerchunk.toml` configuration (including automatic Ollama VRAM unloading when `unload_after_ollama = true`).
 
 #### Usage
 
 ```bash
-png2md <config> <image> [options]
+png2md <image> [options]
 ```
 
 | Option | Description |
 | --- | --- |
-| `config` | Path to `pdf2md.toml` configuration file |
 | `image` | Path to the input PNG file |
 | `-o, --output PATH` | Write Markdown output to a file (default: print to `stdout`) |
-| `--profile NAME` | Named profile from `pdf2md.toml` |
+| `--config PATH` | Explicit path to `kerchunk.toml` (auto-discovered if omitted) |
+| `--profile NAME` | Named profile from `kerchunk.toml` |
 | `--model NAME` | Override VLM model name |
 | `--doc-type {hardware,general}` | VLM prompt profile (default: `hardware`) |
 | `--kind {figure,full_page}` | Prompt kind (default: `figure`) |
@@ -377,17 +377,17 @@ png2md <config> <image> [options]
 
 ```bash
 # Transcribe a hardware diagram to stdout using the default profile
-png2md pdf2md.toml diagrams/clock_tree.png
+png2md diagrams/clock_tree.png
 
 # Save Markdown output with section and caption context using a named profile
-png2md pdf2md.toml figures/reg_map.png \
+png2md figures/reg_map.png \
   --profile work \
   --section "Control Registers" \
   --caption "Figure 4.2: CTRL_REG Bitfields" \
   -o ctrl_reg.md
 
 # Transcribe a full scanned page with the general prompt profile
-png2md pdf2md.toml scans/page_03.png --doc-type general --kind full_page -o page_03.md
+png2md scans/page_03.png --doc-type general --kind full_page -o page_03.md
 ```
 
 ### Development & Testing

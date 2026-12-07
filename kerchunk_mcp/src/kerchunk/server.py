@@ -302,12 +302,35 @@ def _install_exception_hooks() -> None:
     threading.excepthook = _threading_excepthook
 
 
+def _parse_server_args(argv: list[str] | None = None) -> tuple[str | None, str | None]:
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        prog="kerchunk",
+        description="AST-aware semantic code & documentation search MCP server.",
+    )
+    parser.add_argument(
+        "--config",
+        default=None,
+        help="Path to kerchunk.toml (default: KERCHUNK_CONFIG, ./kerchunk.toml, or ~/.config/kerchunk/kerchunk.toml).",
+    )
+    parser.add_argument(
+        "--profile",
+        default=None,
+        help="Named profile from kerchunk.toml (default: KERCHUNK_PROFILE or default_profile).",
+    )
+    args = parser.parse_args(argv)
+    return args.config, args.profile
+
+
 def main() -> None:
     """CLI entry point: configure logging, launch background indexing, and serve MCP over stdio."""
     # Redirect sys.stdout to sys.stderr during startup/imports so stray prints or
     # third-party library banners can never corrupt the MCP JSON-RPC stream.
     real_stdout = sys.stdout
     sys.stdout = sys.stderr
+
+    config_arg, profile_arg = _parse_server_args()
 
     _configure_logging(_early_log_file())
     _install_exception_hooks()
@@ -321,10 +344,10 @@ def main() -> None:
     try:
         from .config import Config
 
-        cfg = Config.from_env()
-        # Re-apply logging in case Config.from_env() created `.kerchunk/` or resolved a different path.
+        cfg = Config.from_env(config_path=config_arg, profile=profile_arg)
+        # Re-apply logging in case kerchunk.toml enabled log_file or Config resolved a different path.
         _configure_logging(cfg.log_file)
-        log.info("Starting kerchunk server for %s", cfg.root_dir)
+        log.info("Starting kerchunk server for %s (profile=%s)", cfg.root_dir, cfg.profile)
         mcp, store, doc_store, client, indexer = create_server(cfg)
         indexer.start()
         try:

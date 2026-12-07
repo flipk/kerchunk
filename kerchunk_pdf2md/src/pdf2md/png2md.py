@@ -21,10 +21,6 @@ def build_parser() -> argparse.ArgumentParser:
         description="Transcribe a single PNG figure into Markdown using pdf2md's hardware figure prompt.",
     )
     parser.add_argument(
-        "config",
-        help="Path to pdf2md.toml configuration file.",
-    )
-    parser.add_argument(
         "image",
         help="Path to the input PNG file.",
     )
@@ -33,7 +29,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--output",
         help="Optional path to write Markdown output (default: print to stdout).",
     )
-    parser.add_argument("--profile", help="Named profile from pdf2md.toml.")
+    parser.add_argument(
+        "--config",
+        help="Path to kerchunk.toml (default: KERCHUNK_CONFIG, ./kerchunk.toml, or ~/.config/kerchunk/kerchunk.toml).",
+    )
+    parser.add_argument("--profile", help="Named profile from kerchunk.toml.")
     parser.add_argument("--model", help="Override VLM model name.")
     parser.add_argument(
         "--doc-type",

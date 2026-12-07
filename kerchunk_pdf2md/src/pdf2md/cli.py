@@ -35,10 +35,10 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Treat input as a directory of PDFs.",
     )
-    parser.add_argument("--profile", help="Named profile from pdf2md.toml.")
+    parser.add_argument("--profile", help="Named profile from kerchunk.toml.")
     parser.add_argument(
         "--config",
-        help="Path to pdf2md.toml (default: ./pdf2md.toml or ~/.config/pdf2md/config.toml).",
+        help="Path to kerchunk.toml (default: KERCHUNK_CONFIG, ./kerchunk.toml, or ~/.config/kerchunk/kerchunk.toml).",
     )
     parser.add_argument("--base-url", help="Override VLM OpenAI-compatible base URL.")
     parser.add_argument("--model", help="Override VLM model name.")

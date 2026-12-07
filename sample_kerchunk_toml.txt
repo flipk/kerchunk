@@ -1,0 +1,85 @@
+# Unified configuration for kerchunk (MCP server), kerchunk-cli, pdf2md, and png2md.
+#
+# Discovery order (highest to lowest):
+#   1. --config PATH (or KERCHUNK_CONFIG env var)
+#   2. <root>/kerchunk.toml or ./kerchunk.toml
+#   3. ~/.config/kerchunk/kerchunk.toml
+#
+# Precedence: CLI flags > Environment variables > Selected profile in kerchunk.toml > Defaults.
+# API keys support `env:VAR_NAME` indirection so secrets never need to be committed.
+
+default_profile = "home"
+
+# Non-profile settings for kerchunk (MCP server) and kerchunk-cli
+[kerchunk]
+log_file = true
+include_timing = true
+max_chunk_chars = 2400
+min_chunk_chars = 300
+max_ast_depth = 200
+doc_max_chunk_chars = 3600
+doc_min_chunk_chars = 300
+embed_batch_size = 32
+ignore_patterns = []
+
+# --- Home profile ---
+[profiles.home]
+verify_ssl = true
+
+[profiles.home.embed]
+base_url = "http://localhost:11434/v1"
+model = "qwen3-embedding:0.6b"
+api_key = "not-needed"
+
+[profiles.home.rerank]
+base_url = "http://127.0.0.1:8012/v1"
+model = "qwen3-reranker-4b"
+api_key = "not-needed"
+
+[profiles.home.chat]
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-3.5-flash"
+api_key = "env:GEMINI_API_KEY"
+
+[profiles.home.vlm]
+base_url = "http://localhost:11434/v1"
+model = "qwen3-vl:8b"
+api_key = "ollama"
+workers = 1
+# Some complex diagrams require >145 seconds and >17k tokens to parse
+timeout_sec = 240
+max_retries = 1               # Retries on transient errors (429/5xx/network/empty); 0 disables retries
+max_tokens = 32768
+temperature = 0.2
+presence_penalty = 0.2
+repeat_penalty = 1.1          # Ollama-specific anti-repetition; omit for vLLM/LiteLLM
+max_image_dim = 1600
+unload_after_ollama = true    # Frees GPU VRAM after Phase 2 via Ollama keep_alive=0
+
+# --- Work profile ---
+# base_url and api_key set at the profile level act as defaults for embed/rerank/chat/vlm.
+[profiles.work]
+base_url = "https://llm.internal.corp/v1"
+api_key = "env:WORK_LLM_API_KEY"
+verify_ssl = true
+# ca_bundle = "/etc/ssl/certs/ca-certificates.crt"
+
+[profiles.work.embed]
+model = "qwen3-embedding:4b"
+
+[profiles.work.rerank]
+model = "qwen3-reranker-4b"
+
+[profiles.work.chat]
+model = "nemotron-3-550B"
+
+[profiles.work.vlm]
+model = "nemotron-3-550B"
+workers = 1
+timeout_sec = 180
+max_retries = 1
+max_tokens = 32768
+temperature = 0.2
+presence_penalty = 0.2
+max_image_dim = 2048
+unload_after_ollama = false

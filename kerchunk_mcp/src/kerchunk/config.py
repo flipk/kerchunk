@@ -11,7 +11,13 @@ This module defines:
 
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Mapping
 import os
+import tomllib
+
+
+class ConfigError(ValueError):
+    """Raised when kerchunk configuration is invalid or cannot be resolved."""
 
 # Maps lowercase file extensions to language names.
 # Most languages use individual prebuilt `tree-sitter-<lang>` wheels; languages
@@ -84,6 +90,102 @@ IGNORED_DIRS: frozenset[str] = frozenset({
 })
 
 
+def _parse_bool(value: Any, name: str) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"1", "true", "yes", "on"}:
+            return True
+        if lowered in {"0", "false", "no", "off"}:
+            return False
+    raise ConfigError(f"Invalid boolean value for {name}: {value!r}")
+
+
+def _parse_int(value: Any, name: str, *, minimum: int = 1) -> int:
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"Invalid integer value for {name}: {value!r}") from exc
+    if parsed < minimum:
+        raise ConfigError(f"{name} must be >= {minimum}, got {parsed}")
+    return parsed
+
+
+def _resolve_api_key_indirection(raw_key: str, env: Mapping[str, str]) -> str:
+    if raw_key.startswith("env:"):
+        var_name = raw_key[4:].strip()
+        if not var_name:
+            raise ConfigError("Invalid api_key indirection 'env:' without variable name")
+        resolved = env.get(var_name)
+        if not resolved:
+            raise ConfigError(
+                f"Environment variable {var_name!r} referenced by api_key={raw_key!r} is not set"
+            )
+        return resolved
+    return raw_key
+
+
+def _discover_config_path(
+    explicit_path: str | Path | None,
+    root: Path,
+    env: Mapping[str, str],
+) -> Path | None:
+    if explicit_path is not None:
+        path = Path(explicit_path).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"Config file not found: {path}")
+        return path.resolve()
+
+    env_path = env.get("KERCHUNK_CONFIG", "").strip()
+    if env_path:
+        path = Path(env_path).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"Config file from KERCHUNK_CONFIG not found: {path}")
+        return path.resolve()
+
+    candidates = [
+        root / "kerchunk.toml",
+        Path("kerchunk.toml"),
+        Path.home() / ".config" / "kerchunk" / "kerchunk.toml",
+    ]
+    seen: set[Path] = set()
+    for candidate in candidates:
+        resolved = candidate.expanduser().resolve()
+        if resolved in seen:
+            continue
+        seen.add(resolved)
+        if resolved.is_file():
+            return resolved
+    return None
+
+
+def _load_toml(path: Path) -> dict[str, Any]:
+    try:
+        with path.open("rb") as fh:
+            data = tomllib.load(fh)
+    except (OSError, tomllib.TOMLDecodeError) as exc:
+        raise ConfigError(f"Failed to read config file {path}: {exc}") from exc
+    if not isinstance(data, dict):
+        raise ConfigError(f"Config file {path} must contain a TOML table")
+    return data
+
+
+def _parse_ignore_patterns(raw: Any) -> tuple[str, ...]:
+    if raw is None:
+        return ()
+    if isinstance(raw, (list, tuple)):
+        return tuple(str(p).strip() for p in raw if str(p).strip())
+    if isinstance(raw, str):
+        return tuple(
+            p.strip()
+            for line in raw.splitlines()
+            for p in line.split(",")
+            if p.strip()
+        )
+    raise ConfigError(f"Invalid ignore_patterns value: {raw!r}")
+
+
 # Frozen so a single Config instance can be safely shared across the MCP server
 # thread and background indexer worker threads without locking.
 @dataclass(frozen=True)
@@ -109,6 +211,10 @@ class Config:
     doc_min_chunk_chars: int = 300
     embed_batch_size: int = 32
     ignore_patterns: tuple[str, ...] = ()
+    verify_ssl: bool = True
+    ca_bundle: str | None = None
+    profile: str = "home"
+    config_path: Path | None = None
 
     @classmethod
     def from_env(
@@ -117,57 +223,175 @@ class Config:
         *,
         read_only: bool = False,
         db_dir: Path | None = None,
+        config_path: str | Path | None = None,
+        profile: str | None = None,
+        env: Mapping[str, str] | None = None,
     ) -> "Config":
-        """Build a Config from environment variables and optionally prepare `.kerchunk/` storage."""
-        env_root = os.getenv("KERCHUNK_ROOT_DIR", "").strip()
+        """Build a Config from env vars and kerchunk.toml, optionally preparing `.kerchunk/` storage.
+
+        Precedence (highest to lowest):
+          1. Explicit arguments (`cwd`, `config_path`, `profile`)
+          2. Environment variables (`KERCHUNK_*`)
+          3. `kerchunk.toml` (`[kerchunk]` and `[profiles.<profile>]`)
+          4. Built-in defaults
+        """
+        environ = os.environ if env is None else env
+        env_root = environ.get("KERCHUNK_ROOT_DIR", "").strip()
         root = (cwd or (Path(env_root) if env_root else Path.cwd())).resolve()
         resolved_db_dir = db_dir.resolve() if db_dir is not None else (root / ".kerchunk")
         if not read_only:
             resolved_db_dir.mkdir(parents=True, exist_ok=True)
             _ensure_git_exclude(root)
 
-        # Shared defaults allow pointing all services at one OpenAI-compatible proxy,
-        # while per-service env vars (EMBED/RERANK/CHAT) override them individually.
-        # Trailing slashes are stripped so endpoint paths can be joined cleanly.
-        default_url = os.getenv("KERCHUNK_BASE_URL", "http://localhost:8000/v1").rstrip("/")
-        default_key = os.getenv("KERCHUNK_API_KEY", "not-needed")
-        log_enabled = os.getenv("KERCHUNK_LOG_FILE", "").strip().lower() in {"1", "true", "yes", "on"}
-        include_timing = os.getenv("KERCHUNK_INCLUDE_TIMING", "").strip().lower() in {
-            "1",
-            "true",
-            "yes",
-            "on",
-        }
-        raw_ignore = os.getenv("KERCHUNK_IGNORE_PATTERNS", "")
-        ignore_patterns = tuple(
-            p.strip()
-            for line in raw_ignore.splitlines()
-            for p in line.split(",")
-            if p.strip()
+        resolved_config_path = _discover_config_path(config_path, root, environ)
+        toml_data: dict[str, Any] = _load_toml(resolved_config_path) if resolved_config_path else {}
+
+        kerchunk_section = toml_data.get("kerchunk", {})
+        if kerchunk_section and not isinstance(kerchunk_section, dict):
+            raise ConfigError("'[kerchunk]' in config file must be a TOML table")
+
+        profiles_table = toml_data.get("profiles", {})
+        if profiles_table and not isinstance(profiles_table, dict):
+            raise ConfigError("'[profiles]' in config file must be a TOML table")
+
+        explicit_profile = profile or environ.get("KERCHUNK_PROFILE", "").strip() or None
+        selected_profile = explicit_profile or toml_data.get("default_profile") or "home"
+
+        profile_values: dict[str, Any] = {}
+        if profiles_table:
+            if selected_profile in profiles_table:
+                raw_profile = profiles_table[selected_profile]
+                if not isinstance(raw_profile, dict):
+                    raise ConfigError(f"Profile {selected_profile!r} must be a TOML table")
+                profile_values = dict(raw_profile)
+            elif explicit_profile is not None or resolved_config_path is not None:
+                available = ", ".join(sorted(profiles_table.keys())) or "(none)"
+                raise ConfigError(
+                    f"Profile {selected_profile!r} not found in {resolved_config_path}. "
+                    f"Available profiles: {available}"
+                )
+
+        def _service_table(name: str) -> dict[str, Any]:
+            raw = profile_values.get(name, {})
+            if raw is None:
+                return {}
+            if not isinstance(raw, dict):
+                raise ConfigError(f"'[profiles.{selected_profile}.{name}]' must be a TOML table")
+            return raw
+
+        embed_tbl = _service_table("embed")
+        rerank_tbl = _service_table("rerank")
+        chat_tbl = _service_table("chat")
+
+        env_base_url = environ.get("KERCHUNK_BASE_URL", "").strip()
+        env_api_key = environ.get("KERCHUNK_API_KEY", "").strip()
+        profile_base_url = str(profile_values.get("base_url") or "").strip()
+        profile_api_key = str(profile_values.get("api_key") or "").strip()
+
+        def _resolve_url(env_var: str, svc_tbl: dict[str, Any]) -> str:
+            raw = (
+                environ.get(env_var, "").strip()
+                or env_base_url
+                or str(svc_tbl.get("base_url") or "").strip()
+                or profile_base_url
+                or "http://localhost:8000/v1"
+            )
+            return raw.rstrip("/")
+
+        def _resolve_model(env_var: str, svc_tbl: dict[str, Any], default: str | None) -> str | None:
+            if env_var in environ:
+                val = environ[env_var].strip()
+                return val or None
+            if "model" in svc_tbl and svc_tbl["model"] is not None:
+                val = str(svc_tbl["model"]).strip()
+                return val or None
+            return default
+
+        def _resolve_key(env_var: str, svc_tbl: dict[str, Any], *, required: bool) -> str:
+            raw = (
+                environ.get(env_var, "").strip()
+                or env_api_key
+                or str(svc_tbl.get("api_key") or "").strip()
+                or profile_api_key
+                or "not-needed"
+            )
+            if not required and raw.startswith("env:"):
+                # Don't fail on an unused optional service's missing env var.
+                return "not-needed"
+            return _resolve_api_key_indirection(raw, environ)
+
+        embed_model = _resolve_model("KERCHUNK_EMBED_MODEL", embed_tbl, "qwen3-embedding:4b") or "qwen3-embedding:4b"
+        rerank_model = _resolve_model("KERCHUNK_RERANK_MODEL", rerank_tbl, None)
+        chat_model = _resolve_model("KERCHUNK_CHAT_MODEL", chat_tbl, None)
+
+        def _pick_kerchunk(key: str, env_var: str, default: Any) -> Any:
+            if env_var in environ and environ[env_var] != "":
+                return environ[env_var]
+            if key in kerchunk_section and kerchunk_section[key] is not None:
+                return kerchunk_section[key]
+            return default
+
+        log_enabled = _parse_bool(_pick_kerchunk("log_file", "KERCHUNK_LOG_FILE", False), "log_file")
+        include_timing = _parse_bool(
+            _pick_kerchunk("include_timing", "KERCHUNK_INCLUDE_TIMING", False), "include_timing"
         )
+        ignore_patterns = _parse_ignore_patterns(
+            _pick_kerchunk("ignore_patterns", "KERCHUNK_IGNORE_PATTERNS", ())
+        )
+
+        verify_ssl_raw = (
+            environ["KERCHUNK_VERIFY_SSL"]
+            if environ.get("KERCHUNK_VERIFY_SSL", "") != ""
+            else profile_values.get("verify_ssl", True)
+        )
+        verify_ssl = _parse_bool(verify_ssl_raw, "verify_ssl")
+
+        ca_bundle_raw = (
+            environ.get("KERCHUNK_CA_BUNDLE", "").strip()
+            or (str(profile_values["ca_bundle"]).strip() if profile_values.get("ca_bundle") else "")
+        )
+        ca_bundle = str(Path(ca_bundle_raw).expanduser()) if ca_bundle_raw else None
 
         return cls(
             root_dir=root,
             db_path=resolved_db_dir / "index.duckdb",
             doc_db_path=resolved_db_dir / "docs.duckdb",
-            embed_url=(os.getenv("KERCHUNK_EMBED_URL") or default_url).rstrip("/"),
-            embed_model=os.getenv("KERCHUNK_EMBED_MODEL", "qwen3-embedding:4b"),
-            embed_api_key=os.getenv("KERCHUNK_EMBED_API_KEY") or default_key,
-            rerank_url=(os.getenv("KERCHUNK_RERANK_URL") or default_url).rstrip("/"),
-            # Leaving rerank_model or chat_model unset disables reranking / multi-hop research.
-            rerank_model=os.getenv("KERCHUNK_RERANK_MODEL") or None,
-            rerank_api_key=os.getenv("KERCHUNK_RERANK_API_KEY") or default_key,
-            chat_url=(os.getenv("KERCHUNK_CHAT_URL") or default_url).rstrip("/"),
-            chat_model=os.getenv("KERCHUNK_CHAT_MODEL") or None,
-            chat_api_key=os.getenv("KERCHUNK_CHAT_API_KEY") or default_key,
+            embed_url=_resolve_url("KERCHUNK_EMBED_URL", embed_tbl),
+            embed_model=embed_model,
+            embed_api_key=_resolve_key("KERCHUNK_EMBED_API_KEY", embed_tbl, required=True),
+            rerank_url=_resolve_url("KERCHUNK_RERANK_URL", rerank_tbl),
+            rerank_model=rerank_model,
+            rerank_api_key=_resolve_key("KERCHUNK_RERANK_API_KEY", rerank_tbl, required=bool(rerank_model)),
+            chat_url=_resolve_url("KERCHUNK_CHAT_URL", chat_tbl),
+            chat_model=chat_model,
+            chat_api_key=_resolve_key("KERCHUNK_CHAT_API_KEY", chat_tbl, required=bool(chat_model)),
             log_file=resolved_db_dir / "kerchunk.log" if log_enabled else None,
             include_timing=include_timing,
-            max_chunk_chars=int(os.getenv("KERCHUNK_MAX_CHUNK_CHARS", "2400")),
-            min_chunk_chars=int(os.getenv("KERCHUNK_MIN_CHUNK_CHARS", "300")),
-            max_ast_depth=int(os.getenv("KERCHUNK_MAX_AST_DEPTH", "200")),
-            doc_max_chunk_chars=int(os.getenv("KERCHUNK_DOC_MAX_CHUNK_CHARS", "3600")),
-            doc_min_chunk_chars=int(os.getenv("KERCHUNK_DOC_MIN_CHUNK_CHARS", "300")),
+            max_chunk_chars=_parse_int(
+                _pick_kerchunk("max_chunk_chars", "KERCHUNK_MAX_CHUNK_CHARS", 2400), "max_chunk_chars"
+            ),
+            min_chunk_chars=_parse_int(
+                _pick_kerchunk("min_chunk_chars", "KERCHUNK_MIN_CHUNK_CHARS", 300), "min_chunk_chars", minimum=0
+            ),
+            max_ast_depth=_parse_int(
+                _pick_kerchunk("max_ast_depth", "KERCHUNK_MAX_AST_DEPTH", 200), "max_ast_depth"
+            ),
+            doc_max_chunk_chars=_parse_int(
+                _pick_kerchunk("doc_max_chunk_chars", "KERCHUNK_DOC_MAX_CHUNK_CHARS", 3600), "doc_max_chunk_chars"
+            ),
+            doc_min_chunk_chars=_parse_int(
+                _pick_kerchunk("doc_min_chunk_chars", "KERCHUNK_DOC_MIN_CHUNK_CHARS", 300),
+                "doc_min_chunk_chars",
+                minimum=0,
+            ),
+            embed_batch_size=_parse_int(
+                _pick_kerchunk("embed_batch_size", "KERCHUNK_EMBED_BATCH_SIZE", 32), "embed_batch_size"
+            ),
             ignore_patterns=ignore_patterns,
+            verify_ssl=verify_ssl,
+            ca_bundle=ca_bundle,
+            profile=selected_profile,
+            config_path=resolved_config_path,
         )
 
 

@@ -12,6 +12,7 @@ sync with the working tree using a producer-consumer pipeline:
   unchanged files via SHA-256 content hashes, and batch embedding HTTP calls.
 """
 
+from dataclasses import dataclass
 import hashlib
 import logging
 import os
@@ -19,6 +20,7 @@ from pathlib import Path
 import queue
 import threading
 import time
+from typing import Callable, Literal
 import pathspec
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
@@ -31,6 +33,43 @@ from .doc_chunker import chunk_markdown, chunk_plaintext
 from .telemetry import MetricsRegistry, TimingContext, format_debug_spans, record_meta, span
 
 log = logging.getLogger("kerchunk.watcher")
+
+
+@dataclass(frozen=True)
+class ScanProgress:
+    """Progress update emitted during a foreground `RepoIndexer.scan_once()` run."""
+
+    phase: Literal["discovered", "file"]
+    kind: Literal["code", "doc"] | None = None
+    path: str | None = None
+    status: Literal["indexed", "skipped", "error"] | None = None
+    chunks: int = 0
+    error: str | None = None
+    current: int = 0
+    total: int = 0
+    code_total: int = 0
+    doc_total: int = 0
+    pruned_code: int = 0
+    pruned_doc: int = 0
+
+
+@dataclass(frozen=True)
+class ScanSummary:
+    """Summary returned by `RepoIndexer.scan_once()`."""
+
+    code_files_total: int
+    code_files_indexed: int
+    code_files_skipped: int
+    code_chunks_indexed: int
+    code_files_pruned: int
+    code_errors: int
+    doc_files_total: int
+    doc_files_indexed: int
+    doc_files_skipped: int
+    doc_chunks_indexed: int
+    doc_files_pruned: int
+    doc_errors: int
+    elapsed_s: float
 
 
 class RepoIndexer(FileSystemEventHandler):
@@ -224,6 +263,177 @@ class RepoIndexer(FileSystemEventHandler):
 
         self._code_queue.put(("scan_done", Path()))
 
+    def scan_once(
+        self,
+        progress_callback: Callable[[ScanProgress], None] | None = None,
+    ) -> ScanSummary:
+        """Synchronously walk and index the repository without starting background threads.
+
+        Prunes stale DB entries for deleted files, indexes all discovered code and
+        documentation files (skipping unchanged files via SHA-256), and optionally
+        invokes `progress_callback` after discovery and after each file is processed.
+        """
+        t0 = time.perf_counter()
+        log.info("Starting foreground scan of %s", self.cfg.root_dir)
+
+        code_files: list[tuple[str, Path]] = []
+        doc_files: list[tuple[str, Path]] = []
+        seen_code_paths: set[str] = set()
+        seen_doc_paths: set[str] = set()
+
+        for dirpath, dirnames, filenames in os.walk(self.cfg.root_dir):
+            current_dir = Path(dirpath)
+            dirnames[:] = sorted(
+                d for d in dirnames if not self._is_ignored_dir(current_dir / d)
+            )
+            for filename in sorted(filenames):
+                path = current_dir / filename
+                kind = self._classify_path(path)
+                if kind is None:
+                    continue
+                rel = path.relative_to(self.cfg.root_dir).as_posix()
+                if kind == "code":
+                    seen_code_paths.add(rel)
+                    code_files.append((rel, path))
+                elif kind == "doc":
+                    seen_doc_paths.add(rel)
+                    doc_files.append((rel, path))
+
+        pruned_code = 0
+        existing_code = self.store.list_indexed_files()
+        for stale in sorted(existing_code - seen_code_paths):
+            log.info("Pruning stale code file from index: %s", stale)
+            self.store.delete_file(stale)
+            pruned_code += 1
+
+        pruned_doc = 0
+        if self.doc_store is not None:
+            existing_docs = self.doc_store.list_indexed_files()
+            for stale in sorted(existing_docs - seen_doc_paths):
+                log.info("Pruning stale doc file from index: %s", stale)
+                self.doc_store.delete_file(stale)
+                pruned_doc += 1
+
+        total_code = len(code_files)
+        total_doc = len(doc_files)
+        total_files = total_code + total_doc
+
+        if progress_callback is not None:
+            progress_callback(
+                ScanProgress(
+                    phase="discovered",
+                    total=total_files,
+                    code_total=total_code,
+                    doc_total=total_doc,
+                    pruned_code=pruned_code,
+                    pruned_doc=pruned_doc,
+                )
+            )
+
+        code_indexed = 0
+        code_skipped = 0
+        code_chunks = 0
+        code_errors = 0
+        doc_indexed = 0
+        doc_skipped = 0
+        doc_chunks = 0
+        doc_errors = 0
+        current = 0
+
+        for rel, path in code_files:
+            current += 1
+            error_msg: str | None = None
+            chunks = 0
+            status: Literal["indexed", "skipped", "error"]
+            try:
+                outcome, chunks = self._process_code("upsert", path)
+                if outcome == "indexed":
+                    code_indexed += 1
+                    code_chunks += chunks
+                    status = "indexed"
+                else:
+                    code_skipped += 1
+                    status = "skipped"
+            except Exception as exc:
+                log.exception("Failed to index code %s", path)
+                code_errors += 1
+                status = "error"
+                error_msg = str(exc)
+
+            if progress_callback is not None:
+                progress_callback(
+                    ScanProgress(
+                        phase="file",
+                        kind="code",
+                        path=rel,
+                        status=status,
+                        chunks=chunks,
+                        error=error_msg,
+                        current=current,
+                        total=total_files,
+                        code_total=total_code,
+                        doc_total=total_doc,
+                        pruned_code=pruned_code,
+                        pruned_doc=pruned_doc,
+                    )
+                )
+
+        for rel, path in doc_files:
+            current += 1
+            error_msg = None
+            chunks = 0
+            try:
+                outcome, chunks = self._process_doc("upsert", path)
+                if outcome == "indexed":
+                    doc_indexed += 1
+                    doc_chunks += chunks
+                    status = "indexed"
+                else:
+                    doc_skipped += 1
+                    status = "skipped"
+            except Exception as exc:
+                log.exception("Failed to index doc %s", path)
+                doc_errors += 1
+                status = "error"
+                error_msg = str(exc)
+
+            if progress_callback is not None:
+                progress_callback(
+                    ScanProgress(
+                        phase="file",
+                        kind="doc",
+                        path=rel,
+                        status=status,
+                        chunks=chunks,
+                        error=error_msg,
+                        current=current,
+                        total=total_files,
+                        code_total=total_code,
+                        doc_total=total_doc,
+                        pruned_code=pruned_code,
+                        pruned_doc=pruned_doc,
+                    )
+                )
+
+        self.initial_scan_complete.set()
+        self.initial_doc_scan_complete.set()
+        elapsed_s = time.perf_counter() - t0
+        return ScanSummary(
+            code_files_total=total_code,
+            code_files_indexed=code_indexed,
+            code_files_skipped=code_skipped,
+            code_chunks_indexed=code_chunks,
+            code_files_pruned=pruned_code,
+            code_errors=code_errors,
+            doc_files_total=total_doc,
+            doc_files_indexed=doc_indexed,
+            doc_files_skipped=doc_skipped,
+            doc_chunks_indexed=doc_chunks,
+            doc_files_pruned=pruned_doc,
+            doc_errors=doc_errors,
+            elapsed_s=elapsed_s,
+        )
+
     def on_created(self, event: FileSystemEvent) -> None:
         if not event.is_directory:
             p = Path(event.src_path)
@@ -346,17 +556,17 @@ class RepoIndexer(FileSystemEventHandler):
                     self.initial_doc_scan_complete.set()
                     log.info("Initial doc scan complete")
 
-    def _process_code(self, op: str, path: Path) -> None:
+    def _process_code(self, op: str, path: Path) -> tuple[str, int]:
         """Delete or incrementally re-chunk and re-embed a single source file."""
         try:
             rel = path.relative_to(self.cfg.root_dir).as_posix()
         except ValueError:
-            return
+            return ("skipped", 0)
 
         if op == "delete" or not path.exists():
             log.info("Removing deleted code file from index: %s", rel)
             self.store.delete_file(rel)
-            return
+            return ("deleted", 0)
 
         with TimingContext("index_code", {"file": rel}) as tctx:
             try:
@@ -364,7 +574,7 @@ class RepoIndexer(FileSystemEventHandler):
                     raw = path.read_bytes()
             except OSError:
                 # File may have been transiently locked or removed between event and read.
-                return
+                return ("skipped", 0)
 
             # Skip unchanged files via SHA-256 so restarts and no-op saves don't re-embed.
             with span("sha256", "python_cpu"):
@@ -373,11 +583,11 @@ class RepoIndexer(FileSystemEventHandler):
                 record_meta(skipped_unchanged=True)
                 if self.metrics is not None:
                     self.metrics.record_index_file("code", tctx.summary(), chunks=0, skipped=True)
-                return
+                return ("skipped", 0)
 
             lang = detect_code_language(path)
             if lang is None:
-                return
+                return ("skipped", 0)
             with span("chunk_code", "python_cpu"):
                 chunks = chunk_source(
                     rel,
@@ -403,27 +613,28 @@ class RepoIndexer(FileSystemEventHandler):
         if log.isEnabledFor(logging.DEBUG):
             log.debug("%s", format_debug_spans(summary))
         log.info("Indexed code %s (%d chunks)", rel, len(chunks))
+        return ("indexed", len(chunks))
 
-    def _process_doc(self, op: str, path: Path) -> None:
+    def _process_doc(self, op: str, path: Path) -> tuple[str, int]:
         """Delete or incrementally re-chunk and re-embed a single Markdown file."""
         if self.doc_store is None:
-            return
+            return ("skipped", 0)
         try:
             rel = path.relative_to(self.cfg.root_dir).as_posix()
         except ValueError:
-            return
+            return ("skipped", 0)
 
         if op == "delete" or not path.exists():
             log.info("Removing deleted doc file from index: %s", rel)
             self.doc_store.delete_file(rel)
-            return
+            return ("deleted", 0)
 
         with TimingContext("index_doc", {"file": rel}) as tctx:
             try:
                 with span("file_read", "db_io"):
                     raw = path.read_bytes()
             except OSError:
-                return
+                return ("skipped", 0)
 
             with span("sha256", "python_cpu"):
                 digest = hashlib.sha256(raw).hexdigest()
@@ -431,7 +642,7 @@ class RepoIndexer(FileSystemEventHandler):
                 record_meta(skipped_unchanged=True)
                 if self.metrics is not None:
                     self.metrics.record_index_file("doc", tctx.summary(), chunks=0, skipped=True)
-                return
+                return ("skipped", 0)
 
             with span("chunk_doc", "python_cpu"):
                 if path.suffix.lower() == ".txt":
@@ -463,3 +674,4 @@ class RepoIndexer(FileSystemEventHandler):
         if log.isEnabledFor(logging.DEBUG):
             log.debug("%s", format_debug_spans(summary))
         log.info("Indexed doc %s (%d chunks)", rel, len(chunks))
+        return ("indexed", len(chunks))
