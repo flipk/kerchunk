@@ -23,6 +23,21 @@ RETRYABLE_STATUS_CODES = {429, 500, 502, 503, 504}
 class VLMError(RuntimeError):
     """Raised when a Vision LLM API call fails."""
 
+    def __init__(
+        self,
+        message: str,
+        *,
+        reasoning: str | None = None,
+        latency_sec: float = 0.0,
+        prompt_tokens: int | None = None,
+        completion_tokens: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.reasoning = reasoning
+        self.latency_sec = latency_sec
+        self.prompt_tokens = prompt_tokens
+        self.completion_tokens = completion_tokens
+
 
 @dataclass(frozen=True, slots=True)
 class VLMResponse:
@@ -33,6 +48,7 @@ class VLMResponse:
     latency_sec: float
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    reasoning: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +86,18 @@ def _extract_message_text(data: dict[str, Any]) -> str:
                 parts.append(str(part.get("text", "")))
         return "\n".join(parts).strip()
     raise VLMError(f"Unexpected VLM message content format: {content!r}")
+
+
+def _extract_reasoning_text(data: dict[str, Any]) -> str | None:
+    choices = data.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    message = choices[0].get("message", {})
+    for key in ("reasoning", "thinking", "reasoning_content"):
+        val = message.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
 
 
 def _derive_ollama_host(base_url: str) -> str:
@@ -125,16 +153,19 @@ class VLMClient:
         *,
         system_prompt: str,
         user_prompt: str,
-        max_tokens: int = 32768,
-        temperature: float = 0.0,
+        max_tokens: int | None = None,
+        temperature: float | None = None,
     ) -> VLMResponse:
         """Send a base64-encoded PNG to /chat/completions and return the transcription."""
         b64_png = base64.b64encode(image_bytes).decode("ascii")
         url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+        effective_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
+        effective_temp = temperature if temperature is not None else self.config.temperature
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "temperature": temperature,
-            "max_tokens": max_tokens,
+            "temperature": effective_temp,
+            "presence_penalty": self.config.presence_penalty,
+            "max_tokens": effective_max_tokens,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {
@@ -149,6 +180,8 @@ class VLMClient:
                 },
             ],
         }
+        if self.config.repeat_penalty is not None:
+            payload["repeat_penalty"] = self.config.repeat_penalty
         if self.config.unload_after_ollama:
             payload["think"] = False
 
@@ -206,28 +239,42 @@ class VLMClient:
                 ) from exc
 
             content = _extract_message_text(data)
+            reasoning = _extract_reasoning_text(data)
+            usage = data.get("usage") or {}
             if not content.strip():
                 empty_attempts += 1
-                last_error = VLMError("VLM returned empty transcription content")
+                last_error = VLMError(
+                    "VLM returned empty transcription content",
+                    reasoning=reasoning,
+                    latency_sec=latency,
+                    prompt_tokens=usage.get("prompt_tokens"),
+                    completion_tokens=usage.get("completion_tokens"),
+                )
                 if empty_attempts <= max_empty_retries and attempt < self.max_retries:
+                    payload["temperature"] = max(effective_temp, 0.5)
                     logger.warning(
-                        "VLM returned empty content (empty attempt %d/%d), retrying...",
+                        "VLM returned empty content (empty attempt %d/%d), retrying with temperature=%.2f...",
                         empty_attempts,
                         max_empty_retries + 1,
+                        payload["temperature"],
                     )
                     self._sleep_backoff(attempt)
                     continue
                 raise VLMError(
                     f"VLM endpoint {url} returned empty transcription content after "
-                    f"{empty_attempts} attempts"
+                    f"{empty_attempts} attempts",
+                    reasoning=reasoning,
+                    latency_sec=latency,
+                    prompt_tokens=usage.get("prompt_tokens"),
+                    completion_tokens=usage.get("completion_tokens"),
                 )
-            usage = data.get("usage") or {}
             return VLMResponse(
                 content=content,
                 model=str(data.get("model") or self.config.model),
                 latency_sec=latency,
                 prompt_tokens=usage.get("prompt_tokens"),
                 completion_tokens=usage.get("completion_tokens"),
+                reasoning=reasoning,
             )
 
         raise VLMError(f"VLM request failed: {last_error}")

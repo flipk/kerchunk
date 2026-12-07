@@ -27,6 +27,10 @@ DEFAULTS: dict[str, Any] = {
     "api_key": "ollama",
     "workers": 1,
     "timeout_sec": 240.0,
+    "max_tokens": 8192,
+    "temperature": 0.2,
+    "presence_penalty": 0.2,
+    "repeat_penalty": None,
     "max_image_dim": 1600,
     "unload_after_ollama": True,
     "verify_ssl": True,
@@ -52,6 +56,10 @@ class VLMConfig:
     max_image_dim: int
     unload_after_ollama: bool
     verify_ssl: bool
+    max_tokens: int = 8192
+    temperature: float = 0.2
+    presence_penalty: float = 0.2
+    repeat_penalty: float | None = None
     ca_bundle: str | None = None
     config_path: Path | None = None
 
@@ -183,6 +191,17 @@ def load_config(
 
     workers = _parse_int(pick("workers", "PDF2MD_WORKERS"), "workers", minimum=1)
     timeout_sec = _parse_float(pick("timeout_sec", "PDF2MD_TIMEOUT_SEC"), "timeout_sec", minimum=1.0)
+    max_tokens = _parse_int(pick("max_tokens", "PDF2MD_MAX_TOKENS"), "max_tokens", minimum=1)
+    temperature = _parse_float(pick("temperature", "PDF2MD_TEMPERATURE"), "temperature", minimum=0.0)
+    presence_penalty = _parse_float(
+        pick("presence_penalty", "PDF2MD_PRESENCE_PENALTY"), "presence_penalty", minimum=-2.0
+    )
+    repeat_penalty_raw = pick("repeat_penalty", "PDF2MD_REPEAT_PENALTY")
+    repeat_penalty = (
+        _parse_float(repeat_penalty_raw, "repeat_penalty", minimum=0.0)
+        if repeat_penalty_raw is not None and repeat_penalty_raw != ""
+        else None
+    )
     max_image_dim = _parse_int(
         pick("max_image_dim", "PDF2MD_MAX_IMAGE_DIM"), "max_image_dim", minimum=64
     )
@@ -201,6 +220,10 @@ def load_config(
         api_key=api_key,
         workers=workers,
         timeout_sec=timeout_sec,
+        max_tokens=max_tokens,
+        temperature=temperature,
+        presence_penalty=presence_penalty,
+        repeat_penalty=repeat_penalty,
         max_image_dim=max_image_dim,
         unload_after_ollama=unload_after_ollama,
         verify_ssl=verify_ssl,

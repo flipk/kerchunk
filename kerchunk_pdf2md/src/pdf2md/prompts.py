@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-PROMPT_VERSION = "v3"
+PROMPT_VERSION = "v4"
 
 DocType = Literal["hardware", "general"]
 ItemKind = Literal["figure", "full_page"]
@@ -15,7 +15,7 @@ Transcribe the provided diagram, figure, register bitfield, timing diagram, or t
 
 Strict rules:
 1. NEVER summarize, paraphrase, or omit technical details. Preserve every table/figure title, register name, hex offset, port/instance qualifier, bit range, field name, access type (R/W, RO, WO, W1C, etc.), reset value, active-low/high polarity, and timing constraint verbatim. Read each row's qualifier independently rather than copying from adjacent rows.
-2. Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe each register or bitfield slice using the fixed 5-column schema `| Bits | Field | Access | Reset | Notes |`, putting `-` for any attribute not shown in the image.
+2. Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe each register or bitfield slice using the fixed 5-column schema `| Bits | Field | Access | Reset | Notes |`, putting `-` for any attribute not shown in the image. If the register name or hex offset is not shown in the image or surrounding context, omit the offset and use a generic heading such as `#### Register Bitfield`—never stall or guess a missing name.
 3. Verify exact bit widths and column ranges independently on EVERY row:
    - Determine every field's bit range strictly from the column header numbers directly above that field's box—never infer bit positions from the field's index number (e.g., a 2-bit field like MODE14[1:0] under columns 29 and 28 is `29:28`, NOT `14:13`).
    - Adjacent fields MUST have contiguous, non-overlapping bit ranges stepping down from MSB to LSB (e.g., `31:30`, `29:28`, `27:26`—never overlapping like `15:14`, `14:13`).

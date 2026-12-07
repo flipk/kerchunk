@@ -102,14 +102,42 @@ def convert_pdf(
             key_to_bytes[key] = img_bytes
 
         pending_keys: list[str] = []
+        key_status: dict[str, tuple[str, float]] = {}
         for key, items in key_to_items.items():
             cached = cache.get(key)
             if cached is not None:
                 cache_hits += 1
+                key_status[key] = ("cached", cached.latency_sec)
+                logger.debug(
+                    "VLM cache hit (page %d): %s -> %s",
+                    items[0].page_num,
+                    items[0].image_path,
+                    cache._entry_path(key),
+                )
                 for item in items:
                     transcriptions[item.item_id] = cached.content
             else:
                 pending_keys.append(key)
+
+        def _write_index() -> None:
+            index_lines = [
+                "page\tstatus\tlatency_s\tkind\treason\tpng\tjson\tsection"
+            ]
+            for k, items_for_key in key_to_items.items():
+                st, lat = key_status.get(k, ("pending", 0.0))
+                jpath = cache._entry_path(k)
+                for it in items_for_key:
+                    sec = " ".join((it.section_heading or "").split())
+                    index_lines.append(
+                        f"{it.page_num}\t{st}\t{lat:.2f}\t{it.kind}\t{it.reason}\t"
+                        f"{it.image_path}\t{jpath}\t{sec}"
+                    )
+            cache_root.mkdir(parents=True, exist_ok=True)
+            (cache_root / f"{src_path.stem}.index.txt").write_text(
+                "\n".join(index_lines) + "\n", encoding="utf-8"
+            )
+
+        _write_index()
 
         logger.info(
             "Phase 2 (VLM): %d unique items (%d cache hits, %d to transcribe, workers=%d)",
@@ -133,6 +161,14 @@ def convert_pdf(
                         surrounding_text=rep_item.surrounding_text,
                     )
                     try:
+                        logger.debug(
+                            "Submitting VLM image (page %d, kind=%s, reason=%s): %s -> %s",
+                            rep_item.page_num,
+                            rep_item.kind,
+                            rep_item.reason,
+                            rep_item.image_path,
+                            cache._entry_path(key),
+                        )
                         resp = client.transcribe_image(
                             key_to_bytes[key],
                             system_prompt=sys_prompt,
@@ -148,8 +184,11 @@ def convert_pdf(
                             latency_sec=resp.latency_sec,
                             prompt_tokens=resp.prompt_tokens,
                             completion_tokens=resp.completion_tokens,
+                            reasoning=resp.reasoning,
+                            image_path=str(rep_item.image_path),
                         )
                         cache.put(entry)
+                        key_status[key] = ("ok", resp.latency_sec)
                         return key, resp.content, None
                     except VLMError as exc:
                         logger.error(
@@ -158,6 +197,22 @@ def convert_pdf(
                             rep_item.item_id,
                             exc,
                         )
+                        failed_entry = VLMCacheEntry(
+                            cache_key=key,
+                            content="",
+                            model=config.model,
+                            doc_type=doc_type,
+                            prompt_version=PROMPT_VERSION,
+                            kind=rep_item.kind,
+                            latency_sec=exc.latency_sec,
+                            prompt_tokens=exc.prompt_tokens,
+                            completion_tokens=exc.completion_tokens,
+                            reasoning=exc.reasoning,
+                            error=str(exc),
+                            image_path=str(rep_item.image_path),
+                        )
+                        cache.put(failed_entry)
+                        key_status[key] = ("failed", exc.latency_sec)
                         return key, None, str(exc)
 
                 with (
@@ -179,6 +234,7 @@ def convert_pdf(
                         else:
                             for item in key_to_items[key]:
                                 failures[item.item_id] = err or "unknown_error"
+                        _write_index()
                         vlm_bar.advance(1)
 
                 if config.unload_after_ollama:
@@ -186,6 +242,8 @@ def convert_pdf(
             finally:
                 if owns_client:
                     client.close()
+
+        _write_index()
 
     # Phase 3: Kerchunk-native Markdown + audit manifest assembly
     elapsed = time.perf_counter() - start_time

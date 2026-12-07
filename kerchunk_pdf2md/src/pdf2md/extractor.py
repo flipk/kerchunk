@@ -34,6 +34,7 @@ _SUBSEC_4_RE = re.compile(r"^(?:\d+|[A-Z])\.\d+\.\d+\.\d+\s+\S")
 _NUMBERED_LIST_RE = re.compile(r"^\d+\.\s+\S")
 _BULLET_LIST_RE = re.compile(r"^[•●▪▫◦]\s+\S")
 _MD_CONTROL_LEADING_RE = re.compile(r"^([#>]|[-*+](?=\s))")
+_METADATA_LINE_RE = re.compile(r"^(?:Address\s+offset|Reset\s+value|Offset)\s*:", re.IGNORECASE)
 _NON_HEADING_LABELS = frozenset(
     {"NOTE", "NOTES", "WARNING", "CAUTION", "IMPORTANT", "TABLE", "PAGE", "FIGURE", "EXAMPLE", "EXAMPLES"}
 )
@@ -509,7 +510,7 @@ def _detect_heading_level(
     line_count: int = 1,
 ) -> int | None:
     """Determine Markdown heading level (1..4) from TOC, font size, or bold structural patterns."""
-    if _TOC_LEADER_RE.search(text):
+    if _TOC_LEADER_RE.search(text) or _METADATA_LINE_RE.match(text.strip()):
         return None
 
     toc_level = toc_lookup.get(text.lower())

@@ -26,6 +26,9 @@ class VLMCacheEntry:
     latency_sec: float
     prompt_tokens: int | None = None
     completion_tokens: int | None = None
+    reasoning: str | None = None
+    error: str | None = None
+    image_path: str | None = None
 
 
 def compute_cache_key(
@@ -76,9 +79,12 @@ class VLMCache:
                 latency_sec=float(data.get("latency_sec", 0.0)),
                 prompt_tokens=data.get("prompt_tokens"),
                 completion_tokens=data.get("completion_tokens"),
+                reasoning=data.get("reasoning"),
+                error=data.get("error"),
+                image_path=data.get("image_path"),
             )
-            if not entry.content.strip():
-                logger.warning("Ignoring empty cache entry %s", path)
+            if entry.error or not entry.content.strip():
+                logger.warning("Ignoring failed/empty cache entry %s", path)
                 return None
             return entry
         except (OSError, KeyError, TypeError, ValueError) as exc:
@@ -86,7 +92,7 @@ class VLMCache:
             return None
 
     def put(self, entry: VLMCacheEntry) -> Path:
-        if not entry.content.strip():
+        if not entry.error and not entry.content.strip():
             raise ValueError(f"Refusing to cache empty VLM transcription for {entry.cache_key}")
         self.vlm_dir.mkdir(parents=True, exist_ok=True)
         target = self._entry_path(entry.cache_key)
