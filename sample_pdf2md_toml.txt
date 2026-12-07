@@ -7,8 +7,10 @@ base_url = "http://localhost:11434/v1"
 model = "qwen3-vl:8b"
 api_key = "ollama"
 workers = 1
+# i've seen diagrams that require >145 seconds to parse!
 timeout_sec = 240
-max_tokens = 8192
+# i've seen diagrams that require >17k of tokens to parse!
+max_tokens = 32768
 temperature = 0.2
 presence_penalty = 0.2
 repeat_penalty = 1.1          # Ollama-specific anti-repetition; omit for vLLM/LiteLLM
@@ -22,7 +24,7 @@ model = "nemotron-3-550B"
 api_key = "env:WORK_LLM_API_KEY"
 workers = 8
 timeout_sec = 180
-max_tokens = 8192
+max_tokens = 32768
 temperature = 0.2
 presence_penalty = 0.2
 max_image_dim = 2048
