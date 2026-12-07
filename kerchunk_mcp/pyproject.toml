@@ -38,6 +38,7 @@ dependencies = [
 
 [project.scripts]
 kerchunk = "kerchunk.server:main"
+kerchunk-cli = "kerchunk.cli:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

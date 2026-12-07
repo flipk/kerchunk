@@ -42,14 +42,14 @@ def create_server(
     from .client import InferenceClient
     from .config import Config
     from .db import DocVectorStore, VectorStore
-    from .research import CodeResearcher, DocResearcher, extract_doc_tokens
+    from .query import format_code_hits, format_doc_hits, search_code_hits, search_doc_hits
+    from .research import CodeResearcher, DocResearcher
     from .telemetry import (
         MetricsRegistry,
         TimingContext,
         format_debug_spans,
         format_perf_log,
         format_timing_footer,
-        span,
     )
     from .watcher import RepoIndexer
 
@@ -98,22 +98,16 @@ def create_server(
         with TimingContext(
             "search_code", {"limit": limit, "rerank_enabled": bool(cfg.rerank_model)}
         ) as tctx:
-            query_vec = client.embed([query])[0]
-            with span("tokenize", "python_cpu"):
-                tokens = [t for t in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", query)]
-            # Over-fetch 3x (at least 24) when a reranker is active so the cross-encoder
-            # can promote relevant hits that ranked lower under bi-encoder similarity alone.
-            candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
-
-            candidates = store.search(
-                query_embedding=query_vec,
-                keyword_terms=tokens,
-                limit=candidate_limit,
+            hits = search_code_hits(
+                cfg,
+                store,
+                client,
+                query,
+                limit=limit,
                 language=language,
                 path_prefix=path_prefix,
             )
-
-            if not candidates:
+            if not hits:
                 # Surface index stats so the caller can tell whether the index is still warming up.
                 stats = store.stats()
                 result = (
@@ -122,30 +116,7 @@ def create_server(
                     f"initial_scan_complete={indexer.initial_scan_complete.is_set()})."
                 )
             else:
-                if cfg.rerank_model and len(candidates) > 1:
-                    reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
-                    if reranked:
-                        # Reorder candidates by reranker score; bounds check guards against malformed responses.
-                        candidates = [
-                            {**candidates[idx], "score": score}
-                            for idx, score in reranked
-                            if 0 <= idx < len(candidates)
-                        ]
-                    else:
-                        # Fall back to the original hybrid DuckDB ranking if reranking failed.
-                        candidates = candidates[:limit]
-                else:
-                    candidates = candidates[:limit]
-
-                with span("format_output", "python_cpu"):
-                    blocks: list[str] = []
-                    for idx, hit in enumerate(candidates, start=1):
-                        blocks.append(
-                            f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
-                            f"(scope: `{hit['symbol_path']}`, score: {hit['score']:.3f})\n"
-                            f"```{hit['language']}\n{hit['content']}\n```"
-                        )
-                    result = "\n\n".join(blocks)
+                result = format_code_hits(hits)
         return _finalize_tool(tctx, result)
 
     if researcher is not None:
@@ -202,20 +173,16 @@ def create_server(
         with TimingContext(
             "search_docs", {"limit": limit, "rerank_enabled": bool(cfg.rerank_model)}
         ) as tctx:
-            query_vec = client.embed([query])[0]
-            with span("tokenize", "python_cpu"):
-                tokens = extract_doc_tokens(query)
-            candidate_limit = max(limit * 3, 24) if cfg.rerank_model else limit
-
-            candidates = doc_store.search(
-                query_embedding=query_vec,
-                keyword_terms=tokens,
-                limit=candidate_limit,
+            hits = search_doc_hits(
+                cfg,
+                doc_store,
+                client,
+                query,
+                limit=limit,
                 path_prefix=path_prefix,
                 section=section,
             )
-
-            if not candidates:
+            if not hits:
                 stats = doc_store.stats()
                 result = (
                     f"No documentation matches found (doc_files={stats['indexed_files']}, "
@@ -223,29 +190,7 @@ def create_server(
                     f"initial_doc_scan_complete={indexer.initial_doc_scan_complete.is_set()})."
                 )
             else:
-                if cfg.rerank_model and len(candidates) > 1:
-                    reranked = client.rerank(query, [c["content"] for c in candidates], top_n=limit)
-                    if reranked:
-                        candidates = [
-                            {**candidates[idx], "score": score}
-                            for idx, score in reranked
-                            if 0 <= idx < len(candidates)
-                        ]
-                    else:
-                        candidates = candidates[:limit]
-                else:
-                    candidates = candidates[:limit]
-
-                with span("format_output", "python_cpu"):
-                    blocks: list[str] = []
-                    for idx, hit in enumerate(candidates, start=1):
-                        table_tag = ", table" if hit["has_table"] else ""
-                        blocks.append(
-                            f"### [{idx}] {hit['file_path']}:{hit['start_line']}-{hit['end_line']} "
-                            f"(section: `{hit['section_path']}`{table_tag}, score: {hit['score']:.3f})\n"
-                            f"{hit['content']}"
-                        )
-                    result = "\n\n".join(blocks)
+                result = format_doc_hits(hits)
         return _finalize_tool(tctx, result)
 
     if doc_researcher is not None:

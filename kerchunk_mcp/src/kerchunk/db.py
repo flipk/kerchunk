@@ -40,12 +40,16 @@ def _locked(lock: threading.Lock) -> Iterator[None]:
 
 
 class VectorStore:
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
+        self.read_only = read_only
+        if read_only and not db_path.exists():
+            raise FileNotFoundError(f"Code index database not found: {db_path}")
         # Serialize all access to `_conn` across the server thread and watcher worker thread.
         self._lock = threading.Lock()
-        self._conn = duckdb.connect(str(db_path))
-        self._init_schema()
+        self._conn = duckdb.connect(str(db_path), read_only=read_only)
+        if not read_only:
+            self._init_schema()
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -226,11 +230,15 @@ class VectorStore:
 class DocVectorStore:
     """DuckDB vector store for Markdown documentation chunks (mirrors `VectorStore`)."""
 
-    def __init__(self, db_path: Path) -> None:
+    def __init__(self, db_path: Path, *, read_only: bool = False) -> None:
         self.db_path = db_path
+        self.read_only = read_only
+        if read_only and not db_path.exists():
+            raise FileNotFoundError(f"Documentation index database not found: {db_path}")
         self._lock = threading.Lock()
-        self._conn = duckdb.connect(str(db_path))
-        self._init_schema()
+        self._conn = duckdb.connect(str(db_path), read_only=read_only)
+        if not read_only:
+            self._init_schema()
 
     def _init_schema(self) -> None:
         with self._lock:

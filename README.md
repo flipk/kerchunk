@@ -35,10 +35,10 @@ python3 -m venv venv
 source venv/bin/activate
 pip install --upgrade pip
 
-# Install the MCP server (provides the `kerchunk` command)
+# Install the MCP server and CLI (provides the `kerchunk` and `kerchunk-cli` commands)
 pip install -e ./kerchunk_mcp
 
-# Install the PDF-to-Markdown converter (provides the `pdf2md` command)
+# Install the PDF-to-Markdown converter (provides the `pdf2md` and `png2md` commands)
 pip install -e ./kerchunk_pdf2md
 ```
 
@@ -74,6 +74,48 @@ pip install -e "./kerchunk_pdf2md[dev]"
 | `doc_research` | Deep multi-hop technical documentation research across manuals, datasheets, specs, and Markdown docs (enabled when `KERCHUNK_CHAT_MODEL` is set). |
 | `index_status` | Reports code and documentation indexing progress, file/chunk counts, database paths, and active model configuration. |
 | `perf_stats` | Reports live in-memory timing breakdowns (model vs. DuckDB I/O vs. Python CPU), p95 latencies, and indexing throughput; accepts `reset=True` to clear stats. |
+
+### Standalone CLI (`kerchunk-cli`)
+
+`kerchunk_mcp` also installs `kerchunk-cli`, a read-only command-line interface for querying an existing `.kerchunk/` database directly without starting the MCP server or background file watcher. It uses the same `KERCHUNK_*` environment variables as the MCP server.
+
+#### Subcommands
+
+| Subcommand | Description | Options |
+| --- | --- | --- |
+| `search-code <query>` | Hybrid semantic + lexical AST-aware code search. | `--limit N` (default: `8`), `--language LANG`, `--path-prefix PREFIX` |
+| `search-docs <query>` | Hybrid semantic + lexical Markdown documentation search. | `--limit N` (default: `8`), `--path-prefix PREFIX`, `--section SUBSTR` |
+| `code-research <question>` | Multi-hop architectural code research (requires `KERCHUNK_CHAT_MODEL`). | `--max-hops N` (default: `2`), `--language LANG`, `--path-prefix PREFIX` |
+| `doc-research <question>` | Multi-hop technical documentation research (requires `KERCHUNK_CHAT_MODEL`). | `--max-hops N` (default: `2`), `--path-prefix PREFIX` |
+| `status` | Show indexed file/chunk counts, database paths, and active model configuration. | *(none)* |
+
+#### Global Options
+
+| Option | Description |
+| --- | --- |
+| `--root PATH` | Repository root directory containing `.kerchunk/` (default: `KERCHUNK_ROOT_DIR` or current working directory). |
+| `--db-dir PATH` | Explicit path to a `.kerchunk/` directory (overrides `--root` for database lookup). |
+| `--json` | Output structured JSON (supported by `search-code`, `search-docs`, and `status`). |
+| `--timing` | Append a timing breakdown footer to text output. |
+| `-v, --verbose` | Enable debug logging to `stderr`. |
+
+#### Examples
+
+```bash
+# Check index counts and active model configuration
+kerchunk-cli status
+
+# Search code with language and path filters
+kerchunk-cli search-code "reranker retry logic" --language python --limit 5
+
+# Search documentation and output JSON
+kerchunk-cli --json search-docs "reset value" --section "Registers"
+
+# Run multi-hop research against a specific repo root
+kerchunk-cli --root /path/to/repo code-research "How does incremental re-indexing work?"
+```
+
+> **Note:** Because DuckDB holds a lock while the `kerchunk` MCP server is open in write mode, stop any running `kerchunk` MCP server for the target repository before querying it with `kerchunk-cli`.
 
 ### Model Requirements
 
@@ -305,6 +347,48 @@ For each input `manual.pdf`, `pdf2md` writes two files to `--output-dir`:
    - Transcribed figures emitted as dedicated sub-headings with top-level lists and GFM tables (so `kerchunk_mcp` preserves `section_path` breadcrumbs and row-aware table splitting).
    - Explicit `<!-- VLM_FAILED: ... -->` markers if any item fails after retries.
 2. **`manual.manifest.json`** — Machine-readable audit report containing source PDF SHA-256, page counts, triage breakdown (`text_only`, `hybrid_figures`, `full_page_vlm`), table/figure counts, cache hit/miss stats, elapsed time, and any failed items.
+
+### Standalone Image Transcription (`png2md`)
+
+`kerchunk_pdf2md` also installs `png2md`, a standalone CLI tool for transcribing a single PNG image (such as an isolated schematic, register bitfield diagram, or scanned page) directly into sanitized Markdown using `pdf2md`'s Vision LLM pipeline, prompt profiles, and `pdf2md.toml` configuration (including automatic Ollama VRAM unloading when `unload_after_ollama = true`).
+
+#### Usage
+
+```bash
+png2md <config> <image> [options]
+```
+
+| Option | Description |
+| --- | --- |
+| `config` | Path to `pdf2md.toml` configuration file |
+| `image` | Path to the input PNG file |
+| `-o, --output PATH` | Write Markdown output to a file (default: print to `stdout`) |
+| `--profile NAME` | Named profile from `pdf2md.toml` |
+| `--model NAME` | Override VLM model name |
+| `--doc-type {hardware,general}` | VLM prompt profile (default: `hardware`) |
+| `--kind {figure,full_page}` | Prompt kind (default: `figure`) |
+| `--section TEXT` | Optional section heading context |
+| `--caption TEXT` | Optional figure caption context |
+| `--context TEXT` | Optional surrounding text context |
+| `-v, --verbose` | Enable debug logging |
+| `--version` | Show version and exit |
+
+#### Examples
+
+```bash
+# Transcribe a hardware diagram to stdout using the default profile
+png2md pdf2md.toml diagrams/clock_tree.png
+
+# Save Markdown output with section and caption context using a named profile
+png2md pdf2md.toml figures/reg_map.png \
+  --profile work \
+  --section "Control Registers" \
+  --caption "Figure 4.2: CTRL_REG Bitfields" \
+  -o ctrl_reg.md
+
+# Transcribe a full scanned page with the general prompt profile
+png2md pdf2md.toml scans/page_03.png --doc-type general --kind full_page -o page_03.md
+```
 
 ### Development & Testing
 

@@ -111,13 +111,20 @@ class Config:
     ignore_patterns: tuple[str, ...] = ()
 
     @classmethod
-    def from_env(cls, cwd: Path | None = None) -> "Config":
-        """Build a Config from environment variables and prepare `.kerchunk/` storage."""
+    def from_env(
+        cls,
+        cwd: Path | None = None,
+        *,
+        read_only: bool = False,
+        db_dir: Path | None = None,
+    ) -> "Config":
+        """Build a Config from environment variables and optionally prepare `.kerchunk/` storage."""
         env_root = os.getenv("KERCHUNK_ROOT_DIR", "").strip()
         root = (cwd or (Path(env_root) if env_root else Path.cwd())).resolve()
-        db_dir = root / ".kerchunk"
-        db_dir.mkdir(parents=True, exist_ok=True)
-        _ensure_git_exclude(root)
+        resolved_db_dir = db_dir.resolve() if db_dir is not None else (root / ".kerchunk")
+        if not read_only:
+            resolved_db_dir.mkdir(parents=True, exist_ok=True)
+            _ensure_git_exclude(root)
 
         # Shared defaults allow pointing all services at one OpenAI-compatible proxy,
         # while per-service env vars (EMBED/RERANK/CHAT) override them individually.
@@ -141,8 +148,8 @@ class Config:
 
         return cls(
             root_dir=root,
-            db_path=db_dir / "index.duckdb",
-            doc_db_path=db_dir / "docs.duckdb",
+            db_path=resolved_db_dir / "index.duckdb",
+            doc_db_path=resolved_db_dir / "docs.duckdb",
             embed_url=(os.getenv("KERCHUNK_EMBED_URL") or default_url).rstrip("/"),
             embed_model=os.getenv("KERCHUNK_EMBED_MODEL", "qwen3-embedding:4b"),
             embed_api_key=os.getenv("KERCHUNK_EMBED_API_KEY") or default_key,
@@ -153,7 +160,7 @@ class Config:
             chat_url=(os.getenv("KERCHUNK_CHAT_URL") or default_url).rstrip("/"),
             chat_model=os.getenv("KERCHUNK_CHAT_MODEL") or None,
             chat_api_key=os.getenv("KERCHUNK_CHAT_API_KEY") or default_key,
-            log_file=db_dir / "kerchunk.log" if log_enabled else None,
+            log_file=resolved_db_dir / "kerchunk.log" if log_enabled else None,
             include_timing=include_timing,
             max_chunk_chars=int(os.getenv("KERCHUNK_MAX_CHUNK_CHARS", "2400")),
             min_chunk_chars=int(os.getenv("KERCHUNK_MIN_CHUNK_CHARS", "300")),
