@@ -1,4 +1,4 @@
-"""OpenAI-compatible Vision LLM client with retries, preflight probe, and Ollama unload."""
+"""Vision LLM HTTP client supporting OpenAI (/v1/chat/completions) and Ollama (/api/chat)."""
 
 from __future__ import annotations
 
@@ -100,6 +100,34 @@ def _extract_reasoning_text(data: dict[str, Any]) -> str | None:
     return None
 
 
+def _extract_ollama_message_text(data: dict[str, Any]) -> str:
+    message = data.get("message")
+    if not isinstance(message, dict):
+        raise VLMError(f"Unexpected Ollama VLM response (missing message): {data!r}")
+    content = message.get("content")
+    if isinstance(content, str):
+        return content.strip()
+    raise VLMError(f"Unexpected Ollama VLM message content format: {content!r}")
+
+
+def _extract_ollama_reasoning_text(data: dict[str, Any]) -> str | None:
+    message = data.get("message")
+    if not isinstance(message, dict):
+        return None
+    for key in ("thinking", "reasoning", "reasoning_content"):
+        val = message.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _extract_usage(data: dict[str, Any], *, is_ollama: bool) -> tuple[int | None, int | None]:
+    if is_ollama:
+        return data.get("prompt_eval_count"), data.get("eval_count")
+    usage = data.get("usage") or {}
+    return usage.get("prompt_tokens"), usage.get("completion_tokens")
+
+
 def _derive_ollama_host(base_url: str) -> str:
     url = base_url.rstrip("/")
     if url.endswith("/v1"):
@@ -156,34 +184,62 @@ class VLMClient:
         max_tokens: int | None = None,
         temperature: float | None = None,
     ) -> VLMResponse:
-        """Send a base64-encoded PNG to /chat/completions and return the transcription."""
+        """Send a base64-encoded PNG to the configured VLM chat endpoint and return the transcription."""
         b64_png = base64.b64encode(image_bytes).decode("ascii")
-        url = f"{self.config.base_url.rstrip('/')}/chat/completions"
         effective_max_tokens = max_tokens if max_tokens is not None else self.config.max_tokens
         effective_temp = temperature if temperature is not None else self.config.temperature
-        payload: dict[str, Any] = {
-            "model": self.config.model,
-            "temperature": effective_temp,
-            "presence_penalty": self.config.presence_penalty,
-            "max_tokens": effective_max_tokens,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_prompt},
-                        {
-                            "type": "image_url",
-                            "image_url": {"url": f"data:image/png;base64,{b64_png}"},
-                        },
-                    ],
-                },
-            ],
-        }
-        if self.config.repeat_penalty is not None:
-            payload["repeat_penalty"] = self.config.repeat_penalty
-        if self.config.unload_after_ollama:
-            payload["think"] = False
+        is_ollama = self.config.api_format == "ollama"
+
+        if is_ollama:
+            url = f"{_derive_ollama_host(self.config.base_url)}/api/chat"
+            options: dict[str, Any] = {
+                "temperature": effective_temp,
+                "frequency_penalty": self.config.frequency_penalty,
+                "presence_penalty": self.config.presence_penalty,
+                "num_predict": effective_max_tokens,
+            }
+            if self.config.repeat_penalty is not None:
+                options["repeat_penalty"] = self.config.repeat_penalty
+            if self.config.repeat_last_n is not None:
+                options["repeat_last_n"] = self.config.repeat_last_n
+            payload: dict[str, Any] = {
+                "model": self.config.model,
+                "stream": False,
+                "think": False,
+                "options": options,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": user_prompt,
+                        "images": [b64_png],
+                    },
+                ],
+            }
+        else:
+            url = f"{self.config.base_url.rstrip('/')}/chat/completions"
+            payload = {
+                "model": self.config.model,
+                "temperature": effective_temp,
+                "frequency_penalty": self.config.frequency_penalty,
+                "presence_penalty": self.config.presence_penalty,
+                "max_tokens": effective_max_tokens,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": user_prompt},
+                            {
+                                "type": "image_url",
+                                "image_url": {"url": f"data:image/png;base64,{b64_png}"},
+                            },
+                        ],
+                    },
+                ],
+            }
+            if self.config.repetition_penalty is not None:
+                payload["repetition_penalty"] = self.config.repetition_penalty
 
         last_error: Exception | None = None
         empty_attempts = 0
@@ -238,25 +294,33 @@ class VLMClient:
                     f"VLM endpoint {url} returned non-JSON response: {resp.text[:300]!r}"
                 ) from exc
 
-            content = _extract_message_text(data)
-            reasoning = _extract_reasoning_text(data)
-            usage = data.get("usage") or {}
+            content = (
+                _extract_ollama_message_text(data) if is_ollama else _extract_message_text(data)
+            )
+            reasoning = (
+                _extract_ollama_reasoning_text(data) if is_ollama else _extract_reasoning_text(data)
+            )
+            prompt_tokens, completion_tokens = _extract_usage(data, is_ollama=is_ollama)
             if not content.strip():
                 empty_attempts += 1
                 last_error = VLMError(
                     "VLM returned empty transcription content",
                     reasoning=reasoning,
                     latency_sec=latency,
-                    prompt_tokens=usage.get("prompt_tokens"),
-                    completion_tokens=usage.get("completion_tokens"),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                 )
                 if empty_attempts <= max_empty_retries and attempt < self.max_retries:
-                    payload["temperature"] = max(effective_temp, 0.5)
+                    retry_temp = max(effective_temp, 0.5)
+                    if is_ollama:
+                        payload["options"]["temperature"] = retry_temp
+                    else:
+                        payload["temperature"] = retry_temp
                     logger.warning(
                         "VLM returned empty content (empty attempt %d/%d), retrying with temperature=%.2f...",
                         empty_attempts,
                         max_empty_retries + 1,
-                        payload["temperature"],
+                        retry_temp,
                     )
                     self._sleep_backoff(attempt)
                     continue
@@ -265,15 +329,15 @@ class VLMClient:
                     f"{empty_attempts} attempts",
                     reasoning=reasoning,
                     latency_sec=latency,
-                    prompt_tokens=usage.get("prompt_tokens"),
-                    completion_tokens=usage.get("completion_tokens"),
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
                 )
             return VLMResponse(
                 content=content,
                 model=str(data.get("model") or self.config.model),
                 latency_sec=latency,
-                prompt_tokens=usage.get("prompt_tokens"),
-                completion_tokens=usage.get("completion_tokens"),
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
                 reasoning=reasoning,
             )
 
@@ -302,7 +366,11 @@ class VLMClient:
 
     def check(self) -> ProbeResult:
         """Verify endpoint reachability, auth/TLS, and base64 PNG vision support."""
-        models_url = f"{self.config.base_url.rstrip('/')}/models"
+        is_ollama = self.config.api_format == "ollama"
+        if is_ollama:
+            models_url = f"{_derive_ollama_host(self.config.base_url)}/api/tags"
+        else:
+            models_url = f"{self.config.base_url.rstrip('/')}/models"
         models_endpoint_ok = False
 
         try:
@@ -310,11 +378,18 @@ class VLMClient:
             if resp.status_code == 200:
                 models_endpoint_ok = True
                 data = resp.json()
-                model_ids = [
-                    str(item.get("id"))
-                    for item in data.get("data", [])
-                    if isinstance(item, dict) and item.get("id")
-                ]
+                if is_ollama:
+                    model_ids = [
+                        str(item.get("name") or item.get("model"))
+                        for item in data.get("models", [])
+                        if isinstance(item, dict) and (item.get("name") or item.get("model"))
+                    ]
+                else:
+                    model_ids = [
+                        str(item.get("id"))
+                        for item in data.get("data", [])
+                        if isinstance(item, dict) and item.get("id")
+                    ]
                 if model_ids and self.config.model not in model_ids:
                     available = ", ".join(model_ids[:20])
                     raise VLMError(

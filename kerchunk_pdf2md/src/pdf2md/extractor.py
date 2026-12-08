@@ -411,6 +411,9 @@ def _expand_complex_table_bbox(
     return expanded
 
 
+_BIT_HEADER_LINE_RE = re.compile(r"^\s*\d+(?:\s+\d+){3,}\s*$")
+
+
 def _find_local_context(
     bbox: tuple[float, float, float, float],
     text_blocks: list[tuple[tuple[float, float, float, float], str]],
@@ -429,7 +432,11 @@ def _find_local_context(
     heading = default_heading
     selected: list[str] = []
     for _, text in reversed(above):
-        stripped = text.strip()
+        lines = [
+            line for line in text.splitlines()
+            if not _BIT_HEADER_LINE_RE.match(line)
+        ]
+        stripped = "\n".join(lines).strip()
         if not stripped:
             continue
         if stripped.startswith("#"):

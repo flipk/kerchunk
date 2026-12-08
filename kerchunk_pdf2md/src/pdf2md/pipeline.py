@@ -186,6 +186,8 @@ def convert_pdf(
                             completion_tokens=resp.completion_tokens,
                             reasoning=resp.reasoning,
                             image_path=str(rep_item.image_path),
+                            system_prompt=sys_prompt,
+                            user_prompt=usr_prompt,
                         )
                         cache.put(entry)
                         key_status[key] = ("ok", resp.latency_sec)
@@ -210,6 +212,8 @@ def convert_pdf(
                             reasoning=exc.reasoning,
                             error=str(exc),
                             image_path=str(rep_item.image_path),
+                            system_prompt=sys_prompt,
+                            user_prompt=usr_prompt,
                         )
                         cache.put(failed_entry)
                         key_status[key] = ("failed", exc.latency_sec)

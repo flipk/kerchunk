@@ -20,8 +20,11 @@ class ConfigError(ValueError):
     """Raised when configuration is invalid or cannot be resolved."""
 
 
+VALID_API_FORMATS = ("openai", "ollama")
+
 DEFAULTS: dict[str, Any] = {
     "profile": "home",
+    "api_format": "openai",
     "base_url": "http://localhost:11434/v1",
     "model": "qwen3.8:27b",
     "api_key": "ollama",
@@ -30,8 +33,11 @@ DEFAULTS: dict[str, Any] = {
     "max_retries": 4,
     "max_tokens": 8192,
     "temperature": 0.2,
+    "frequency_penalty": 0.0,
     "presence_penalty": 0.2,
     "repeat_penalty": None,
+    "repeat_last_n": None,
+    "repetition_penalty": None,
     "max_image_dim": 1600,
     "unload_after_ollama": True,
     "verify_ssl": True,
@@ -57,11 +63,15 @@ class VLMConfig:
     max_image_dim: int
     unload_after_ollama: bool
     verify_ssl: bool
+    api_format: str = "openai"
     max_retries: int = 4
     max_tokens: int = 8192
     temperature: float = 0.2
+    frequency_penalty: float = 0.0
     presence_penalty: float = 0.2
     repeat_penalty: float | None = None
+    repeat_last_n: int | None = None
+    repetition_penalty: float | None = None
     ca_bundle: str | None = None
     config_path: Path | None = None
 
@@ -204,6 +214,12 @@ def load_config(
             return profile_values[key]
         return DEFAULTS[key]
 
+    api_format = str(pick("api_format", "PDF2MD_API_FORMAT")).strip().lower()
+    if api_format not in VALID_API_FORMATS:
+        raise ConfigError(
+            f"Invalid api_format {api_format!r}; must be one of: {', '.join(VALID_API_FORMATS)}"
+        )
+
     base_url = str(pick("base_url", "PDF2MD_BASE_URL")).strip().rstrip("/")
     if not base_url:
         raise ConfigError("base_url must not be empty")
@@ -220,6 +236,9 @@ def load_config(
     max_retries = _parse_int(pick("max_retries", "PDF2MD_MAX_RETRIES"), "max_retries", minimum=0)
     max_tokens = _parse_int(pick("max_tokens", "PDF2MD_MAX_TOKENS"), "max_tokens", minimum=1)
     temperature = _parse_float(pick("temperature", "PDF2MD_TEMPERATURE"), "temperature", minimum=0.0)
+    frequency_penalty = _parse_float(
+        pick("frequency_penalty", "PDF2MD_FREQUENCY_PENALTY"), "frequency_penalty", minimum=-2.0
+    )
     presence_penalty = _parse_float(
         pick("presence_penalty", "PDF2MD_PRESENCE_PENALTY"), "presence_penalty", minimum=-2.0
     )
@@ -227,6 +246,18 @@ def load_config(
     repeat_penalty = (
         _parse_float(repeat_penalty_raw, "repeat_penalty", minimum=0.0)
         if repeat_penalty_raw is not None and repeat_penalty_raw != ""
+        else None
+    )
+    repeat_last_n_raw = pick("repeat_last_n", "PDF2MD_REPEAT_LAST_N")
+    repeat_last_n = (
+        _parse_int(repeat_last_n_raw, "repeat_last_n", minimum=-1)
+        if repeat_last_n_raw is not None and repeat_last_n_raw != ""
+        else None
+    )
+    repetition_penalty_raw = pick("repetition_penalty", "PDF2MD_REPETITION_PENALTY")
+    repetition_penalty = (
+        _parse_float(repetition_penalty_raw, "repetition_penalty", minimum=0.0)
+        if repetition_penalty_raw is not None and repetition_penalty_raw != ""
         else None
     )
     max_image_dim = _parse_int(
@@ -242,6 +273,7 @@ def load_config(
 
     return VLMConfig(
         profile=selected_profile,
+        api_format=api_format,
         base_url=base_url,
         model=model,
         api_key=api_key,
@@ -250,8 +282,11 @@ def load_config(
         max_retries=max_retries,
         max_tokens=max_tokens,
         temperature=temperature,
+        frequency_penalty=frequency_penalty,
         presence_penalty=presence_penalty,
         repeat_penalty=repeat_penalty,
+        repeat_last_n=repeat_last_n,
+        repetition_penalty=repetition_penalty,
         max_image_dim=max_image_dim,
         unload_after_ollama=unload_after_ollama,
         verify_ssl=verify_ssl,

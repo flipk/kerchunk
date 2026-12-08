@@ -72,3 +72,23 @@ class TestPrompts:
         # Surrounding context snippet is capped at 300 chars
         ctx_line = [ln for ln in usr_p.splitlines() if ln.startswith("Surrounding context:")][0]
         assert len(ctx_line) <= len("Surrounding context: ") + 300
+
+    @pytest.mark.parametrize("kind", ["figure", "full_page"])
+    def test_hardware_prompts_clarify_bitfields_and_narrow_cell_wraps(self, kind: str) -> None:
+        sys_p, _ = get_prompts("hardware", kind)  # type: ignore[arg-type]
+        assert "RDP[7:0]" in sys_p
+        assert "internal bit width" in sys_p
+        assert "Reserve d" in sys_p
+
+
+def test_find_local_context_strips_bit_header_rows() -> None:
+    from pdf2md.extractor import _find_local_context
+
+    text_blocks = [
+        ((50.0, 100.0, 500.0, 120.0), "Address offset: 0x14 Reset value: 0x0FFF AAED."),
+        ((50.0, 125.0, 500.0, 140.0), "31 30 29 28 27 26 25 24 23 22 21 20 19 18 17 16"),
+    ]
+    heading, ctx = _find_local_context((50.0, 150.0, 500.0, 220.0), text_blocks, "FLASH_OPTCR")
+    assert heading == "FLASH_OPTCR"
+    assert "Address offset: 0x14" in ctx
+    assert "31 30 29" not in ctx

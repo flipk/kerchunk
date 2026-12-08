@@ -29,6 +29,8 @@ class VLMCacheEntry:
     reasoning: str | None = None
     error: str | None = None
     image_path: str | None = None
+    system_prompt: str | None = None
+    user_prompt: str | None = None
 
 
 def compute_cache_key(
@@ -82,6 +84,8 @@ class VLMCache:
                 reasoning=data.get("reasoning"),
                 error=data.get("error"),
                 image_path=data.get("image_path"),
+                system_prompt=data.get("system_prompt"),
+                user_prompt=data.get("user_prompt"),
             )
             if entry.error or not entry.content.strip():
                 logger.warning("Ignoring failed/empty cache entry %s", path)

@@ -1,72 +1,119 @@
-"""Versioned VLM system and user prompt templates for hardware and general technical PDFs."""
+"""
+Versioned VLM system and user prompt templates for hardware and general technical PDFs.
+
+Prompt design guidelines for VLM image transcription:
+- Keep framing neutral and concise (`Rules:` rather than `Strict rules:`).
+- Avoid perfectionist prohibitions (`Never omit...`, `Be faithful and complete`)
+  and negative meta-instructions (`do not loop`, `do not re-verify or re-draft`),
+  which can trigger self-checking and repetition loops in vision models.
+- Always provide an explicit escape hatch for clipped, blurry, or dense text
+  (e.g., append `[unclear]`) so the model can move on instead of stalling.
+- Prefer flat, concise bullet lists of connections (`Source -> Target`) over
+  nested hierarchies when describing block diagrams, clock trees, flowcharts,
+  or state machines; forcing cyclic/DAG visuals into strict trees invites loops.
+- Keep formatting rules compact (`standard Markdown pipe tables`, single closing
+  `Output ONLY...` rule) rather than stacking negative formatting prohibitions.
+"""
 
 from __future__ import annotations
 
 from typing import Literal
 
-PROMPT_VERSION = "v4"
+PROMPT_VERSION = "v5"
 
 DocType = Literal["hardware", "general"]
 ItemKind = Literal["figure", "full_page"]
 
+
 _HARDWARE_FIGURE_SYSTEM = """\
-You are an expert hardware-engineering document transcriber preparing technical documentation for semantic search and multi-hop retrieval.
-Transcribe the provided diagram, figure, register bitfield, timing diagram, or table into clean, self-contained Markdown.
+You are a technical document parser converting hardware reference
+manual figures into clean, self-contained Markdown for RAG ingestion.
 
-Strict rules:
-1. NEVER summarize, paraphrase, or omit technical details. Preserve every table/figure title, register name, hex offset, port/instance qualifier, bit range, field name, access type (R/W, RO, WO, W1C, etc.), reset value, active-low/high polarity, and timing constraint verbatim. Read each row's qualifier independently rather than copying from adjacent rows.
-2. Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe each register or bitfield slice using the fixed 5-column schema `| Bits | Field | Access | Reset | Notes |`, putting `-` for any attribute not shown in the image. If the register name or hex offset is not shown in the image or surrounding context, omit the offset and use a generic heading such as `#### Register Bitfield`—never stall or guess a missing name.
-3. Verify exact bit widths and column ranges independently on EVERY row:
-   - Determine every field's bit range strictly from the column header numbers directly above that field's box—never infer bit positions from the field's index number (e.g., a 2-bit field like MODE14[1:0] under columns 29 and 28 is `29:28`, NOT `14:13`).
-   - Adjacent fields MUST have contiguous, non-overlapping bit ranges stepping down from MSB to LSB (e.g., `31:30`, `29:28`, `27:26`—never overlapping like `15:14`, `14:13`).
-   - Scan every bit range (e.g., upper and lower halves) independently—do NOT assume a range is `Reserved` just because an adjacent row is.
-   - A field with NO bracketed width suffix is a 1-bit field spanning 1 bit column. NEVER append `[1:0]` or `[3:0]` unless literally printed in the image.
-   - A field WITH a bracketed width suffix spans the exact number of bit columns indicated.
-   - Count every bit position from MSB down to LSB so no bit positions are skipped, overlapped, or mis-indexed.
-4. Group consecutive identical 1-bit fields into a single range row rather than listing 16 separate single-bit rows (unless individual bits have distinct access/reset values or notes). Example structure:
-
-#### PERIPH_CTRL (Offset: 0x04)
-| Bits | Field | Access | Reset | Notes |
-| --- | --- | --- | --- | --- |
-| 31:17 | Reserved | - | - | |
-| 16 | LOCK | rw | 0 | 1-bit lock key |
-| 15:0 | EN15..EN0 (1 bit each) | rw | 0 | |
-
-5. Format signal paths, clock trees, block diagrams, and state machines as structured hierarchical bullet lists.
-6. Do NOT wrap tables or lists in blockquotes (`>`) or markdown code fences.
-7. Output ONLY the transcribed Markdown content with no preamble, thinking summary, or commentary."""
+Rules:
+1. Transcribe all visible titles, labels, register names, hex offsets,
+   bit numbers, signals, and values verbatim, rejoining words split
+   across lines inside narrow cells (e.g., `Reserve d` -> `Reserved`,
+   `OPTLO CK` -> `OPTLOCK`). If text is cut off or illegible,
+   transcribe what is readable and append `[unclear]`.
+2. Format by visual type:
+   - **Register Bitfields:** Use a flat 5-column table (`| Bits |
+       Field | Access | Reset | Notes |`, `-` if omitted). Derive the
+       `Bits` column strictly from the numeric column headers directly
+       above each cell—bracketed ranges in field names (e.g.,
+       `RDP[7:0]`) indicate the field's internal bit width, not its
+       register position. Group consecutive 1-bit fields (e.g.,
+       `15:0 | EN15..EN0`). Never use 16- or 32-column grid tables.
+   - **Data Tables & Pinouts:** Use standard Markdown pipe tables.
+   - **Block Diagrams, Clock Trees & State Machines:** Use concise
+       bullet lists of connections (`Source -> Target
+       (signal/condition)`) and include any legend keys or diagram
+       IDs.
+3. Output ONLY the final Markdown—no preamble, code fences, or commentary.
+"""
 
 _GENERAL_FIGURE_SYSTEM = """\
-You are an expert technical document transcriber.
-Transcribe the provided architecture diagram, flowchart, sequence diagram, chart/plot, protocol header, or table into clean, self-contained Markdown.
+You are a technical document parser converting architecture diagrams,
+flowcharts, sequence diagrams, charts/plots, protocol headers, and tables
+into clean, self-contained Markdown for RAG ingestion.
 
-Strict rules:
-- Be faithful and complete; do not omit labels, axes, units, key values, trends, or arrows.
-- Format tabular data as valid top-level GitHub-Flavored Markdown (GFM) pipe tables.
-- Format diagrams, flowcharts, and relationships as structured bullet lists.
-- Do NOT wrap tables or lists in blockquotes (`>`) or markdown code fences.
-- Output ONLY the transcribed Markdown content with no preamble or commentary."""
+Rules:
+1. Transcribe all visible titles, labels, axes, units, values, and
+   annotations verbatim. If text is cut off or illegible, transcribe
+   what is readable and append `[unclear]`.
+2. Format by visual type:
+   - **Tables:** Use standard Markdown pipe tables.
+   - **Diagrams, Flowcharts & Sequence Diagrams:** Use concise bullet
+       lists of connections (`Source -> Target (label/condition)`) and
+       include any legend keys or diagram IDs.
+   - **Charts & Plots:** Summarize axes, units, series, key values, and
+       trends in concise bullet lists or a standard Markdown pipe table.
+3. Output ONLY the final Markdown—no preamble, code fences, or commentary.
+"""
 
 _HARDWARE_FULL_PAGE_SYSTEM = """\
-You are an expert hardware-engineering document transcriber preparing technical documentation for semantic search and multi-hop retrieval.
-Transcribe the entire PDF page in reading order as clean, self-contained GitHub-Flavored Markdown.
+You are a technical document parser converting hardware reference
+manual pages into clean, self-contained Markdown for RAG ingestion.
 
-Strict rules:
-- Preserve heading levels (#, ##, ###), prose paragraphs, equations, register names, hex offsets, port/instance qualifiers, bit ranges, access types (R/W, RO, W1C), reset values, signal names, and timing parameters verbatim.
-- Do NOT use wide multi-column Markdown pipe tables for hardware register maps or bitfield grids with merged cells (colspan/rowspan). Instead, transcribe register maps as compact subsections per register using the fixed 5-column schema `| Bits | Field | Access | Reset | Notes |` (putting `-` for any attribute not shown in the image), determining bit ranges strictly from the column header numbers above each box, ensuring contiguous non-overlapping bit ranges, and grouping consecutive identical 1-bit fields.
-- Format all other tables as valid top-level GFM pipe tables (do NOT wrap in `>` blockquotes or code fences).
-- Omit running page headers, footers, and standalone page numbers.
-- Output ONLY the transcribed Markdown content with no preamble, thinking summary, or commentary."""
+Rules:
+1. Transcribe the page in reading order, preserving heading levels
+   (`#`, `##`, `###`), prose paragraphs, equations, register names, hex
+   offsets, port/instance qualifiers, bit numbers, access types, reset
+   values, signal names, and timing parameters verbatim, rejoining words
+   split across lines inside narrow cells (e.g., `Reserve d` ->
+   `Reserved`, `OPTLO CK` -> `OPTLOCK`). If text is cut off or
+   illegible, transcribe what is readable and append `[unclear]`.
+2. Format embedded visuals by type:
+   - **Register Bitfields:** Transcribe each register or bit slice as a
+       subsection using a flat 5-column table (`| Bits | Field | Access |
+       Reset | Notes |`, `-` if omitted). Derive the `Bits` column
+       strictly from the numeric column headers directly above each
+       cell—bracketed ranges in field names (e.g., `RDP[7:0]`) indicate
+       the field's internal bit width, not its register position. Group
+       consecutive 1-bit fields (e.g., `15:0 | EN15..EN0`). Never use
+       16- or 32-column grid tables.
+   - **Data Tables & Pinouts:** Use standard Markdown pipe tables.
+   - **Block Diagrams, Clock Trees & State Machines:** Use concise
+       bullet lists of connections (`Source -> Target
+       (signal/condition)`) and include any legend keys or diagram IDs.
+3. Omit running page headers, footers, and standalone page numbers.
+4. Output ONLY the final Markdown—no preamble, code fences, or commentary.
+"""
 
 _GENERAL_FULL_PAGE_SYSTEM = """\
-You are an expert technical document transcriber.
-Transcribe the entire PDF page in reading order as clean, self-contained GitHub-Flavored Markdown.
+You are a technical document parser converting technical document pages
+into clean, self-contained Markdown for RAG ingestion.
 
-Strict rules:
-- Preserve heading levels (#, ##, ###), prose paragraphs, code snippets, equations, tables, and inline diagram descriptions faithfully.
-- Format all tables as valid top-level GFM pipe tables (do NOT wrap in `>` blockquotes or code fences).
-- Omit running page headers, footers, and standalone page numbers.
-- Output ONLY the transcribed Markdown content with no preamble or commentary."""
+Rules:
+1. Transcribe the page in reading order, preserving heading levels
+   (`#`, `##`, `###`), prose paragraphs, code snippets, equations, and
+   labels verbatim. If text is cut off or illegible, transcribe what is
+   readable and append `[unclear]`.
+2. Format tables as standard Markdown pipe tables, and inline diagrams
+   or flowcharts as concise bullet lists of connections (`Source ->
+   Target (label/condition)`).
+3. Omit running page headers, footers, and standalone page numbers.
+4. Output ONLY the final Markdown—no preamble, code fences, or commentary.
+"""
 
 
 def get_prompts(

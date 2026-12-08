@@ -30,12 +30,16 @@ def test_vlm_cache_put_get_and_corrupt_entry(tmp_path: Path) -> None:
         latency_sec=1.25,
         prompt_tokens=100,
         completion_tokens=40,
+        system_prompt="You are a technical document parser.",
+        user_prompt="Transcribe this figure.",
     )
     path = cache.put(entry)
     assert path.is_file()
 
     loaded = cache.get("abc123")
     assert loaded == entry
+    assert loaded.system_prompt == "You are a technical document parser."
+    assert loaded.user_prompt == "Transcribe this figure."
 
     # Corrupt file should return None instead of crashing
     path.write_text("{not valid json", encoding="utf-8")

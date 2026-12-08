@@ -132,3 +132,136 @@ def test_vlm_client_uses_config_max_retries() -> None:
             )
     http_client.close()
     assert attempts == 2
+
+
+def test_transcribe_payload_penalties_ollama_and_vllm() -> None:
+    captured: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((request.url.path, body))
+        if request.url.path.endswith("/api/chat"):
+            return httpx.Response(
+                200,
+                json={
+                    "model": "qwen3-vl:8b",
+                    "message": {
+                        "role": "assistant",
+                        "content": "ollama ok",
+                        "thinking": "brief thought",
+                    },
+                    "prompt_eval_count": 42,
+                    "eval_count": 17,
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "model": "nemotron-3-550B",
+                "choices": [{"message": {"content": "vllm ok"}}],
+                "usage": {"prompt_tokens": 30, "completion_tokens": 12},
+            },
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        ollama_cfg = _make_config(
+            api_format="ollama",
+            model="qwen3-vl:8b",
+            max_tokens=4096,
+            temperature=0.2,
+            frequency_penalty=0.4,
+            presence_penalty=0.2,
+            repeat_penalty=1.15,
+            repeat_last_n=512,
+            repetition_penalty=1.12,
+        )
+        with VLMClient(ollama_cfg, client=http_client, backoff_base_sec=0.0) as client:
+            ollama_resp = client.transcribe_image(
+                _make_probe_png(), system_prompt="sys", user_prompt="usr"
+            )
+
+        vllm_cfg = _make_config(
+            api_format="openai",
+            model="nemotron-3-550B",
+            frequency_penalty=0.4,
+            presence_penalty=0.2,
+            repeat_penalty=1.15,
+            repeat_last_n=512,
+            repetition_penalty=1.12,
+            unload_after_ollama=False,
+        )
+        with VLMClient(vllm_cfg, client=http_client, backoff_base_sec=0.0) as client:
+            vllm_resp = client.transcribe_image(
+                _make_probe_png(), system_prompt="sys", user_prompt="usr"
+            )
+    finally:
+        http_client.close()
+
+    assert len(captured) == 2
+    (ollama_path, ollama_payload), (vllm_path, vllm_payload) = captured
+
+    assert ollama_path == "/api/chat"
+    assert ollama_payload["stream"] is False
+    assert ollama_payload["think"] is False
+    assert ollama_payload["options"] == {
+        "temperature": 0.2,
+        "frequency_penalty": 0.4,
+        "presence_penalty": 0.2,
+        "num_predict": 4096,
+        "repeat_penalty": 1.15,
+        "repeat_last_n": 512,
+    }
+    assert "repetition_penalty" not in ollama_payload
+    assert "temperature" not in ollama_payload
+    user_msg = ollama_payload["messages"][1]
+    assert user_msg["content"] == "usr"
+    assert isinstance(user_msg["images"], list) and len(user_msg["images"]) == 1
+    assert not user_msg["images"][0].startswith("data:")
+    assert ollama_resp.content == "ollama ok"
+    assert ollama_resp.reasoning == "brief thought"
+    assert ollama_resp.prompt_tokens == 42
+    assert ollama_resp.completion_tokens == 17
+
+    assert vllm_path == "/v1/chat/completions"
+    assert vllm_payload["frequency_penalty"] == 0.4
+    assert vllm_payload["presence_penalty"] == 0.2
+    assert vllm_payload["repetition_penalty"] == 1.12
+    assert "options" not in vllm_payload
+    assert "repeat_penalty" not in vllm_payload
+    assert "repeat_last_n" not in vllm_payload
+    assert "think" not in vllm_payload
+    assert vllm_resp.content == "vllm ok"
+    assert vllm_resp.prompt_tokens == 30
+    assert vllm_resp.completion_tokens == 12
+
+
+def test_ollama_check_and_empty_retry() -> None:
+    seen_temps: list[float] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/api/tags":
+            return httpx.Response(200, json={"models": [{"name": "qwen3-vl:8b"}]})
+        if request.url.path == "/api/chat":
+            body = json.loads(request.content.decode("utf-8"))
+            seen_temps.append(body["options"]["temperature"])
+            if len(seen_temps) == 1:
+                return httpx.Response(
+                    200,
+                    json={"model": "qwen3-vl:8b", "message": {"role": "assistant", "content": ""}},
+                )
+            return httpx.Response(
+                200,
+                json={"model": "qwen3-vl:8b", "message": {"role": "assistant", "content": "OK"}},
+            )
+        return httpx.Response(404)
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    cfg = _make_config(api_format="ollama", model="qwen3-vl:8b", max_retries=2)
+    with VLMClient(cfg, client=http_client, backoff_base_sec=0.0) as client:
+        probe = client.check()
+        assert probe.ok is True
+        assert probe.models_endpoint_ok is True
+        assert probe.response_preview == "OK"
+    http_client.close()
+    assert seen_temps == [0.0, 0.5]

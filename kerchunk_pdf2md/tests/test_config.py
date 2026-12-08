@@ -134,3 +134,92 @@ def test_max_retries_env_and_validation(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="max_retries must be >= 0"):
         load_config(config_path=cfg_file, env={"PDF2MD_MAX_RETRIES": "-1"})
+
+
+def test_penalty_settings_from_toml_and_env(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text(
+        """
+default_profile = "home"
+
+[profiles.home.vlm]
+base_url = "http://localhost:11434/v1"
+model = "qwen3-vl:8b"
+frequency_penalty = 0.4
+presence_penalty = 0.2
+repeat_penalty = 1.15
+repeat_last_n = 512
+
+[profiles.work.vlm]
+base_url = "https://llm.internal/v1"
+model = "nemotron-3-550B"
+frequency_penalty = 0.4
+repetition_penalty = 1.12
+""",
+        encoding="utf-8",
+    )
+
+    home = load_config(config_path=cfg_file, profile="home", env={})
+    assert home.frequency_penalty == 0.4
+    assert home.presence_penalty == 0.2
+    assert home.repeat_penalty == 1.15
+    assert home.repeat_last_n == 512
+    assert home.repetition_penalty is None
+
+    work = load_config(config_path=cfg_file, profile="work", env={})
+    assert work.frequency_penalty == 0.4
+    assert work.repeat_penalty is None
+    assert work.repeat_last_n is None
+    assert work.repetition_penalty == 1.12
+
+    env_override = load_config(
+        config_path=cfg_file,
+        profile="home",
+        env={
+            "PDF2MD_FREQUENCY_PENALTY": "0.6",
+            "PDF2MD_REPEAT_LAST_N": "-1",
+            "PDF2MD_REPETITION_PENALTY": "1.1",
+        },
+    )
+    assert env_override.frequency_penalty == 0.6
+    assert env_override.repeat_last_n == -1
+    assert env_override.repetition_penalty == 1.1
+
+    with pytest.raises(ConfigError, match="repeat_last_n must be >= -1"):
+        load_config(config_path=cfg_file, profile="home", env={"PDF2MD_REPEAT_LAST_N": "-2"})
+
+
+def test_api_format_from_toml_env_and_validation(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text(
+        """
+default_profile = "home"
+
+[profiles.home.vlm]
+api_format = "ollama"
+base_url = "http://localhost:11434/v1"
+model = "qwen3-vl:8b"
+
+[profiles.work.vlm]
+api_format = "openai"
+base_url = "https://llm.internal/v1"
+model = "nemotron-3-550B"
+""",
+        encoding="utf-8",
+    )
+
+    home = load_config(config_path=cfg_file, profile="home", env={})
+    assert home.api_format == "ollama"
+
+    work = load_config(config_path=cfg_file, profile="work", env={})
+    assert work.api_format == "openai"
+
+    env_override = load_config(
+        config_path=cfg_file,
+        profile="home",
+        env={"PDF2MD_API_FORMAT": "openai"},
+    )
+    assert env_override.api_format == "openai"
+
+    with pytest.raises(ConfigError, match="Invalid api_format"):
+        load_config(config_path=cfg_file, profile="home", env={"PDF2MD_API_FORMAT": "anthropic"})
