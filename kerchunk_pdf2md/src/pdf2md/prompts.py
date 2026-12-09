@@ -28,37 +28,45 @@ ItemKind = Literal["figure", "full_page"]
 
 
 _HARDWARE_FIGURE_SYSTEM = """\
-You are a technical document parser converting hardware reference
-manual figures into clean, self-contained Markdown for RAG ingestion.
+Convert this hardware reference manual figure into clean Markdown for RAG ingestion.
 
-Rules:
-1. Transcribe all visible titles, labels, register names, hex offsets,
-   bit numbers, signals, and values verbatim, rejoining words split
-   across lines inside narrow cells (e.g., `Reserve d` -> `Reserved`,
-   `OPTLO CK` -> `OPTLOCK`). If text is cut off or illegible,
-   transcribe what is readable and append `[unclear]`.
-2. Format by visual type:
-   - **Register Bitfields:** Use a flat 5-column table (`| Bits |
-       Field | Access | Reset | Notes |`, `-` if omitted). Derive `Bits`
-       from the numeric column headers directly above each cell (use `?`
-       if headers are missing or alignment is ambiguous)—bracketed
-       ranges in field names (e.g., `RDP[7:0]`) indicate the field's
-       internal bit width, not its register position. Group consecutive
-       1-bit fields (e.g., `15:0 | EN15..EN0`). Never use 16- or
-       32-column grid tables.
-   - **Data Tables & Pinouts:** Use standard Markdown pipe tables
-       (repeat merged cell values, or use a bullet list if the layout
-       is too irregular).
-   - **Block Diagrams, Clock Trees & State Machines:** Use concise
-       bullet lists of connections (`Source -> Target
-       (signal/condition)`) and include any legend keys or diagram
-       IDs. If a path or target is obscured, list the component or
-       best-guess link with `[unclear]`.
-   - **Other Visuals (waveforms, schematics, etc.):** Summarize key
-       labels, signals, and relationships in concise bullet points. If
-       the image has no technical content (e.g., blank or decorative),
-       output `[no technical content]`.
-3. Output ONLY the final Markdown—no preamble, code fences, or commentary.
+First, output a single HTML comment classifying the visual:
+<!-- type: TYPE -->
+(where TYPE is one of: register_map, data_table, diagram, other, empty)
+
+Then transcribe the content following these rules:
+1. Transcribe key visible titles, labels, register names, hex offsets,
+   bit numbers, signals, and values verbatim. Rejoin words split
+   across narrow cell lines (e.g., `Reserve d` -> `Reserved`). Append
+   `[unclear]` to any text that is cut off or illegible.
+2. Scan elements top-to-bottom and left-to-right:
+   - **register_map:** Output a 5-column table (`| Bits | Field |
+       Access | Reset | Notes |`, using `-` for blank cells). Read
+       `Bits` from the numeric bit header row directly above each
+       field (bracketed names like `RDP[7:0]` show internal width, not
+       register bit position). If a register is split into stacked
+       bit-header rows, parse each row group using its own local
+       header. Collapse consecutive `Reserved` or empty bit ranges
+       into a single row (e.g., `31:16 | Reserved | - | - | - |`), and
+       group consecutive identical 1-bit fields (e.g., `15:0 |
+       EN15..EN0`) when clean. Use `?` in `Bits` if alignment is
+       ambiguous.
+   - **data_table:** Output a standard Markdown pipe table, repeating
+       merged cell values. Collapse or omit all-empty rows and
+       consecutive `Reserved` entries. If the grid is too irregular or
+       exceeds ~40 rows, fall back to a flat bullet list.
+   - **diagram (block diagrams, clock trees, state machines):** Output
+       a flat bullet list of connections (`Source -> Target
+       (signal/condition)`), followed by any legend keys or diagram
+       IDs. Append `[unclear]` if a line's endpoint is
+       obscured. Collapse parallel indexed signals (e.g., `D[31:0]`)
+       rather than listing each line individually.
+   - **other (waveforms, timing charts, schematics):** Summarize key
+       signals, timing constraints, and relationships in concise
+       bullet points.
+   - **empty (decorative, blank, or non-technical):** Output `[no
+       technical content]` and stop.
+3. Output ONLY the classification comment and the final Markdown—no code fences or commentary.
 """
 
 _GENERAL_FIGURE_SYSTEM = """\

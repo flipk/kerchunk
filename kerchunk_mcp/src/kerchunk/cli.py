@@ -25,6 +25,32 @@ from .research import CodeResearcher, DocResearcher
 from .telemetry import TimingContext, format_timing_footer
 from .watcher import RepoIndexer, ScanProgress
 
+log = logging.getLogger("kerchunk.cli")
+
+
+def _configure_logging(verbose: bool, log_file: Path | None = None) -> logging.FileHandler | None:
+    """Configure stderr logging and optional `.kerchunk/kerchunk.log` file logging."""
+    stderr_level = logging.DEBUG if verbose else logging.WARNING
+    stderr_handler = logging.StreamHandler(sys.stderr)
+    stderr_handler.setLevel(stderr_level)
+    stderr_handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+
+    handlers: list[logging.Handler] = [stderr_handler]
+    file_handler: logging.FileHandler | None = None
+    if log_file is not None and log_file.parent.is_dir():
+        file_handler = logging.FileHandler(log_file, encoding="utf-8")
+        file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
+        file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        handlers.append(file_handler)
+
+    root_level = logging.DEBUG if verbose else (logging.INFO if file_handler is not None else logging.WARNING)
+    logging.basicConfig(
+        level=root_level,
+        handlers=handlers,
+        force=True,
+    )
+    return file_handler
+
 
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -153,11 +179,7 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
 
-    logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.WARNING,
-        format="%(levelname)s %(name)s: %(message)s",
-        stream=sys.stderr,
-    )
+    _configure_logging(args.verbose)
 
     is_write_command = args.command in {"scan", "index"}
 
@@ -172,14 +194,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     except ConfigError as exc:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
-    include_timing = args.timing or cfg.include_timing
 
-    if args.command in {"code-research", "doc-research"} and not cfg.chat_model:
-        print(
-            f"Error: '{args.command}' requires a chat model (configure [profiles.{cfg.profile}.chat] or KERCHUNK_CHAT_MODEL).",
-            file=sys.stderr,
-        )
-        return 2
+    file_handler = _configure_logging(args.verbose, cfg.log_file)
+    include_timing = args.timing or cfg.include_timing
 
     store: VectorStore | None = None
     doc_store: DocVectorStore | None = None
@@ -187,6 +204,14 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     active_db_path: Path = cfg.db_path
 
     try:
+        log.info("Running kerchunk-cli %s for %s (profile=%s)", args.command, cfg.root_dir, cfg.profile)
+
+        if args.command in {"code-research", "doc-research"} and not cfg.chat_model:
+            print(
+                f"Error: '{args.command}' requires a chat model (configure [profiles.{cfg.profile}.chat] or KERCHUNK_CHAT_MODEL).",
+                file=sys.stderr,
+            )
+            return 2
         if args.command in {"scan", "index"}:
             active_db_path = cfg.db_path
             store = VectorStore(cfg.db_path, read_only=False)
@@ -451,6 +476,9 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             store.close()
         if doc_store is not None:
             doc_store.close()
+        if file_handler is not None:
+            logging.getLogger().removeHandler(file_handler)
+            file_handler.close()
 
 
 def main() -> None:

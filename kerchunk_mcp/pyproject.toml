@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "kerchunk"
 version = "0.1.0"
 description = "AST-aware semantic code search MCP server for OpenCode"
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = [
     "fastmcp>=2.0.0",
     "duckdb>=1.1.0",

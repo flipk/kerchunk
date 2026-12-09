@@ -22,14 +22,14 @@
    looking up a specific register definition, hex address, bitfield table,
    protocol rule, or Markdown section, call `kerchunk_search_docs` (using
    `path_prefix` or `section` filters when helpful) instead of reading
-   large `.md` files in full.
+   large documentation files (`.md`, `.txt`) in full.
 5. **Narrow line reads:** Use the `file_path:start_line-end_line`
    citations returned by any `kerchunk` tool to read only the exact
    surrounding lines you need.
 6. **Fallback criteria:** Only use `grep`/`glob` for literal string
-   constants, non-Markdown config files (`.json`, `.yaml`, `.toml`), or
-   when `kerchunk_index_status` shows `initial_scan_complete: false` (for
-   code) or `initial_doc_scan_complete: false` (for docs).
+   constants, exact filename/path discovery, unindexed/unsupported file
+   types, or when `kerchunk_index_status` shows `initial_scan_complete: false`
+   (for code) or `initial_doc_scan_complete: false` (for docs).
 7. **Status & performance diagnostics:** Use `kerchunk_index_status` to
    verify indexing progress, file/chunk counts, and active model config;
    only call `kerchunk_perf_stats` when explicitly troubleshooting search

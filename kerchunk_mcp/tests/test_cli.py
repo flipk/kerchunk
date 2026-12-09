@@ -131,7 +131,7 @@ def test_research_requires_chat_model(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    monkeypatch.delenv("KERCHUNK_CHAT_MODEL", raising=False)
+    monkeypatch.setenv("KERCHUNK_CHAT_MODEL", "")
     rc = run_cli(["--root", str(populated_repo), "code-research", "how does greet work?"])
     assert rc == 2
     assert "KERCHUNK_CHAT_MODEL" in capsys.readouterr().err
@@ -256,3 +256,44 @@ def test_scan_populates_databases_and_reports_progress(
     assert payload["docs"]["total_files"] == 0
     assert payload["docs"]["pruned_files"] == 1
     assert payload["docs"]["db_files"] == 0
+
+
+def test_toml_log_file_enabled_writes_log_without_stderr_noise(
+    populated_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    toml_path = populated_repo / "kerchunk.toml"
+    toml_path.write_text("[kerchunk]\nlog_file = true\n", encoding="utf-8")
+
+    rc = run_cli(["--root", str(populated_repo), "--config", str(toml_path), "status"])
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert "INFO" not in captured.err
+
+    log_file = populated_repo / ".kerchunk" / "kerchunk.log"
+    assert log_file.is_file()
+    log_text = log_file.read_text(encoding="utf-8")
+    assert "Running kerchunk-cli status" in log_text
+
+
+def test_toml_log_file_disabled_does_not_create_log(
+    populated_repo: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    toml_path = populated_repo / "kerchunk.toml"
+    toml_path.write_text("[kerchunk]\nlog_file = false\n", encoding="utf-8")
+
+    rc = run_cli(["--root", str(populated_repo), "--config", str(toml_path), "status"])
+    assert rc == 0
+    capsys.readouterr()
+    assert not (populated_repo / ".kerchunk" / "kerchunk.log").exists()
+
+
+def test_toml_log_file_does_not_create_db_dir_on_readonly_command(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    toml_path = tmp_path / "kerchunk.toml"
+    toml_path.write_text("[kerchunk]\nlog_file = true\n", encoding="utf-8")
+
+    rc = run_cli(["--root", str(tmp_path), "--config", str(toml_path), "status"])
+    assert rc == 1
+    capsys.readouterr()
+    assert not (tmp_path / ".kerchunk").exists()

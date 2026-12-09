@@ -116,6 +116,9 @@ def test_metrics_registry_window_p95_and_reset() -> None:
 
 
 def test_config_include_timing_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("KERCHUNK_CONFIG", raising=False)
     monkeypatch.delenv("KERCHUNK_INCLUDE_TIMING", raising=False)
     cfg_default = Config.from_env(cwd=tmp_path)
     assert cfg_default.include_timing is False

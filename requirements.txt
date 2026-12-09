@@ -6,6 +6,7 @@ pathspec
 pdfplumber
 pillow
 pymupdf
+pytest
 setuptools
 tree-sitter
 tree-sitter-bash
