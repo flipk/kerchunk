@@ -223,3 +223,41 @@ model = "nemotron-3-550B"
 
     with pytest.raises(ConfigError, match="Invalid api_format"):
         load_config(config_path=cfg_file, profile="home", env={"PDF2MD_API_FORMAT": "anthropic"})
+
+
+def test_thinking_flag_from_toml_env_and_validation(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text(
+        """
+default_profile = "home"
+
+[profiles.home.vlm]
+api_format = "ollama"
+base_url = "http://localhost:11434/v1"
+model = "qwen3-vl:8b"
+thinking = true
+
+[profiles.work.vlm]
+api_format = "openai"
+base_url = "https://llm.internal/v1"
+model = "nemotron-3-550B"
+thinking = false
+""",
+        encoding="utf-8",
+    )
+
+    home = load_config(config_path=cfg_file, profile="home", env={})
+    assert home.thinking is True
+
+    work = load_config(config_path=cfg_file, profile="work", env={})
+    assert work.thinking is False
+
+    env_override = load_config(
+        config_path=cfg_file,
+        profile="work",
+        env={"PDF2MD_THINKING": "true"},
+    )
+    assert env_override.thinking is True
+
+    with pytest.raises(ConfigError, match="Invalid boolean value for thinking"):
+        load_config(config_path=cfg_file, profile="home", env={"PDF2MD_THINKING": "maybe"})

@@ -205,7 +205,7 @@ class VLMClient:
             payload: dict[str, Any] = {
                 "model": self.config.model,
                 "stream": False,
-                "think": False,
+                "think": self.config.thinking,
                 "options": options,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -240,6 +240,8 @@ class VLMClient:
             }
             if self.config.repetition_penalty is not None:
                 payload["repetition_penalty"] = self.config.repetition_penalty
+            if not self.config.thinking:
+                payload["reasoning_effort"] = "none"
 
         last_error: Exception | None = None
         empty_attempts = 0

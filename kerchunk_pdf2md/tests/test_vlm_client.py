@@ -265,3 +265,42 @@ def test_ollama_check_and_empty_retry() -> None:
         assert probe.response_preview == "OK"
     http_client.close()
     assert seen_temps == [0.0, 0.5]
+
+
+def test_thinking_flag_payload_ollama_and_openai() -> None:
+    captured: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((request.url.path, body))
+        if request.url.path.endswith("/api/chat"):
+            return httpx.Response(
+                200,
+                json={"model": "qwen3-vl:8b", "message": {"role": "assistant", "content": "ok"}},
+            )
+        return httpx.Response(
+            200,
+            json={"model": "nemotron-3-550B", "choices": [{"message": {"content": "ok"}}]},
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        for api_format, thinking in [
+            ("ollama", False),
+            ("ollama", True),
+            ("openai", False),
+            ("openai", True),
+        ]:
+            cfg = _make_config(api_format=api_format, thinking=thinking)
+            with VLMClient(cfg, client=http_client, backoff_base_sec=0.0) as client:
+                client.transcribe_image(_make_probe_png(), system_prompt="sys", user_prompt="usr")
+    finally:
+        http_client.close()
+
+    assert len(captured) == 4
+    assert captured[0][1]["think"] is False
+    assert captured[1][1]["think"] is True
+    assert captured[2][1]["reasoning_effort"] == "none"
+    assert "think" not in captured[2][1]
+    assert "reasoning_effort" not in captured[3][1]
+    assert "think" not in captured[3][1]

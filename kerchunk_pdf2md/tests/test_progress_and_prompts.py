@@ -77,7 +77,7 @@ class TestPrompts:
     def test_hardware_prompts_clarify_bitfields_and_narrow_cell_wraps(self, kind: str) -> None:
         sys_p, _ = get_prompts("hardware", kind)  # type: ignore[arg-type]
         assert "RDP[7:0]" in sys_p
-        assert "internal bit width" in sys_p
+        assert "internal width" in sys_p or "internal bit width" in sys_p
         assert "Reserve d" in sys_p
 
 

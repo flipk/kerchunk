@@ -10,8 +10,9 @@ methodologies.
 
 # Git Execution Policy
 
-Agents must treat Git operations as **strictly read-only**. Do not
-make, stage, alter, or push any changes via Git.
+Agents must treat Git operations as **strictly read-only**, with one
+explicit exception below. Do not make, stage, alter, or push any changes
+via Git.
 
 - **Allowed (Read-Only):**
   - Repository status: `git status`, `git status --short`
@@ -23,16 +24,25 @@ make, stage, alter, or push any changes via Git.
   - File search & tree listing: `git ls-files`, `git grep`
 
 - **Forbidden (Modifying/Mutating):**
-  - Staging or committing: `git add`, `git commit`, `git rm`, `git mv`
+  - Staging or committing: `git add`, `git commit` (except under the
+    sole exception below), `git rm`, `git mv`
   - Remote alterations: `git push`, `git fetch`, `git pull`
   - State or ref manipulation: `git checkout`, `git switch`, `git
     reset`, `git restore`, `git clean`
   - Branch or history modification: `git branch -d/-D`, `git merge`,
     `git rebase`, `git cherry-pick`, `git tag`, `git stash`
 
+- **Sole Exception (`commit this pineapple`):**
+  - Only when the user explicitly types `commit this pineapple`, the
+    agent may inspect the currently staged diffs (`git diff --staged`),
+    compose a reasonable commit message summarizing those staged changes,
+    and run `git commit` (without staging any additional files or
+    performing any other mutating Git operations).
+
 *Rule:* If you need to inspect repository state, use only the allowed
- read-only commands. File edits should be handled through normal file
- system modifications—never stage or commit them.
+read-only commands. File edits should be handled through normal file
+system modifications—never stage or commit them unless the user
+explicitly invokes the `commit this pineapple` exception above.
 
 
 # Python Environment

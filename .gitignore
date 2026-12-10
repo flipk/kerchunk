@@ -1,9 +1,10 @@
 __pycache__
 *~
 *egg-info
-/opencode.json
+/opencode.json*
 /kerchunk.toml
 /TODO.txt
 TEST_SESSION.html
 WINDOWS_TODO.html
 /venv
+/docs

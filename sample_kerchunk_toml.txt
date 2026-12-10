@@ -44,13 +44,19 @@ api_key = "env:GEMINI_API_KEY"
 [profiles.home.vlm]
 api_format = "ollama"         # Native Ollama /api/chat (honors options.repeat_penalty, repeat_last_n, think)
 base_url = "http://localhost:11434/v1"
+# instruct model does not support thinking
+#thinking = false
+#model = "qwen3-vl:8b-instruct"
+# on ollama, this is thinking model which does not support not thinking
+thinking = true
 model = "qwen3-vl:8b"
 api_key = "ollama"
 workers = 1
 # Some complex diagrams require >145 seconds and >17k tokens to parse
 timeout_sec = 180
-max_retries = 0               # Retries on transient errors (429/5xx/network/empty); 0 disables retries
 max_tokens = 20000
+# Retries on transient errors (429/5xx/network/empty); 0 disables retries
+max_retries = 1
 temperature = 0.45
 frequency_penalty = 0.2
 presence_penalty = 0.2
@@ -83,9 +89,10 @@ workers = 1
 timeout_sec = 180
 max_retries = 1
 max_tokens = 32768
-temperature = 0.4
-frequency_penalty = 0.4
+temperature = 0.45
+frequency_penalty = 0.2
 presence_penalty = 0.2
 repetition_penalty = 1.10     # vLLM/LiteLLM anti-repetition; omit for Ollama
+thinking = false              # false sends reasoning_effort="none"; true uses server/model default
 max_image_dim = 2048
 unload_after_ollama = false
