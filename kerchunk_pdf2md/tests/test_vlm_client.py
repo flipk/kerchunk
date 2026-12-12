@@ -300,7 +300,8 @@ def test_thinking_flag_payload_ollama_and_openai() -> None:
     assert len(captured) == 4
     assert captured[0][1]["think"] is False
     assert captured[1][1]["think"] is True
-    assert captured[2][1]["reasoning_effort"] == "none"
+    assert captured[2][1]["chat_template_kwargs"] == {"enable_thinking":False}
     assert "think" not in captured[2][1]
-    assert "reasoning_effort" not in captured[3][1]
+    assert "reasoning_effort" not in captured[2][1]
+    assert "chat_template_kwargs" not in captured[3][1]
     assert "think" not in captured[3][1]

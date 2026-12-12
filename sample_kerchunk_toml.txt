@@ -42,14 +42,18 @@ model = "gemini-3.5-flash"
 api_key = "env:GEMINI_API_KEY"
 
 [profiles.home.vlm]
-api_format = "ollama"         # Native Ollama /api/chat (honors options.repeat_penalty, repeat_last_n, think)
+# Native Ollama /api/chat (honors options.repeat_penalty, repeat_last_n, think)
+api_format = "ollama"
 base_url = "http://localhost:11434/v1"
+
 # instruct model does not support thinking
 #thinking = false
 #model = "qwen3-vl:8b-instruct"
+
 # on ollama, this is thinking model which does not support not thinking
 thinking = true
 model = "qwen3-vl:8b"
+
 api_key = "ollama"
 workers = 1
 # Some complex diagrams require >145 seconds and >17k tokens to parse
@@ -60,10 +64,13 @@ max_retries = 1
 temperature = 0.45
 frequency_penalty = 0.2
 presence_penalty = 0.2
-repeat_penalty = 1.10         # Ollama-specific (nested under options); omit for vLLM/LiteLLM
-repeat_last_n = 512           # Ollama lookback window (default 64; -1 for full context)
+# Ollama-specific (nested under options); omit for vLLM/LiteLLM
+repeat_penalty = 1.10
+# Ollama lookback window (default 64; -1 for full context)
+repeat_last_n = 512
 max_image_dim = 1600
-unload_after_ollama = true    # Frees GPU VRAM after Phase 2 via Ollama keep_alive=0
+# Frees GPU VRAM after Phase 2 via Ollama keep_alive=0
+unload_after_ollama = true
 
 # --- Work profile ---
 # base_url and api_key set at the profile level act as defaults for embed/rerank/chat/vlm.
@@ -83,16 +90,25 @@ model = "qwen3-reranker-4b"
 model = "nemotron-3-550B"
 
 [profiles.work.vlm]
-api_format = "openai"         # OpenAI-compatible /v1/chat/completions (vLLM + LiteLLM)
-model = "nemotron-3-550B"
+# OpenAI-compatible /v1/chat/completions (vLLM + LiteLLM)
+api_format = "openai"
+model = "nemotron3_omni_VL_nvfp4"
 workers = 1
 timeout_sec = 180
 max_retries = 1
-max_tokens = 32768
+# on vLLM, at least at work, there is a hard limit of 32768.
+# this must fit the image, prompt, reasoning, and output.
+# so keep this far enough under 32768 to allow room for the
+# image and prompt.
+max_tokens = 22000
 temperature = 0.45
 frequency_penalty = 0.2
 presence_penalty = 0.2
-repetition_penalty = 1.10     # vLLM/LiteLLM anti-repetition; omit for Ollama
-thinking = false              # false sends reasoning_effort="none"; true uses server/model default
+# vLLM/LiteLLM specific anti-repetition; omit for Ollama
+repetition_penalty = 1.10
+# false sends chat_template_kwargs enable_thinking=false;
+# true uses server/model default
+thinking = false
 max_image_dim = 2048
+# not our server, don't command unload.
 unload_after_ollama = false

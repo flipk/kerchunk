@@ -241,7 +241,7 @@ class VLMClient:
             if self.config.repetition_penalty is not None:
                 payload["repetition_penalty"] = self.config.repetition_penalty
             if not self.config.thinking:
-                payload["reasoning_effort"] = "none"
+                payload["chat_template_kwargs"] = {"enable_thinking":False}
 
         last_error: Exception | None = None
         empty_attempts = 0
