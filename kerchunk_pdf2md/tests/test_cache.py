@@ -44,3 +44,21 @@ def test_vlm_cache_put_get_and_corrupt_entry(tmp_path: Path) -> None:
     # Corrupt file should return None instead of crashing
     path.write_text("{not valid json", encoding="utf-8")
     assert cache.get("abc123") is None
+
+
+def test_vlm_cache_allows_empty_content_for_noise_or_empty(tmp_path: Path) -> None:
+    cache = VLMCache(tmp_path)
+    entry = VLMCacheEntry(
+        cache_key="noise123",
+        content="",
+        model="qwen3-vl:8b",
+        doc_type="hardware",
+        prompt_version="v7",
+        kind="figure",
+        latency_sec=0.3,
+        figure_type="noise_or_empty",
+        classification_reason="Blank page divider",
+    )
+    cache.put(entry)
+    loaded = cache.get("noise123")
+    assert loaded == entry

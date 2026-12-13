@@ -41,6 +41,19 @@ base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "gemini-3.5-flash"
 api_key = "env:GEMINI_API_KEY"
 
+[profiles.home.vlm-gemini]
+api_format = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-4-carbon"
+api_key = "env:GEMINI_API_KEY"
+workers = 1
+timeout_sec = 180
+max_retries = 1
+thinking = true
+max_image_dim = 2048
+# not our server, don't command unload.
+unload_after_ollama = false
+
 [profiles.home.vlm]
 # Native Ollama /api/chat (honors options.repeat_penalty, repeat_last_n, think)
 api_format = "ollama"
@@ -61,7 +74,7 @@ timeout_sec = 180
 max_tokens = 20000
 # Retries on transient errors (429/5xx/network/empty); 0 disables retries
 max_retries = 1
-temperature = 0.45
+temperature = 0.1
 frequency_penalty = 0.2
 presence_penalty = 0.2
 # Ollama-specific (nested under options); omit for vLLM/LiteLLM
@@ -92,6 +105,7 @@ model = "nemotron-3-550B"
 [profiles.work.vlm]
 # OpenAI-compatible /v1/chat/completions (vLLM + LiteLLM)
 api_format = "openai"
+# Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4
 model = "nemotron3_omni_VL_nvfp4"
 workers = 1
 timeout_sec = 180

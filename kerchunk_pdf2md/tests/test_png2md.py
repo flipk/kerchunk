@@ -9,7 +9,7 @@ from unittest.mock import MagicMock, patch
 from pdf2md.cache import compute_cache_key
 from pdf2md.config import VLMConfig
 from pdf2md.png2md import main
-from pdf2md.prompts import PROMPT_VERSION, get_prompts
+from pdf2md.prompts import PROMPT_VERSION, get_figure_prompts
 from pdf2md.vlm_client import VLMError, VLMResponse
 
 
@@ -27,10 +27,15 @@ def _make_config() -> VLMConfig:
     )
 
 
-def _mock_client_context(response: VLMResponse | None = None, error: VLMError | None = None):
+def _mock_client_context(
+    response: VLMResponse | list[VLMResponse] | None = None,
+    error: VLMError | None = None,
+):
     client = MagicMock()
     if error is not None:
         client.transcribe_image.side_effect = error
+    elif isinstance(response, list):
+        client.transcribe_image.side_effect = response
     else:
         client.transcribe_image.return_value = response
 
@@ -48,18 +53,24 @@ def test_png2md_json_default_path_and_schema(tmp_path: Path) -> None:
     existing_json = tmp_path / "figure_1.json"
     existing_json.write_text('{"old": true}\n', encoding="utf-8")
 
-    response = VLMResponse(
-        content="### Block Diagram\n- A -> B",
+    cls_response = VLMResponse(
+        content='{"reason": "Shows interconnected functional blocks.", "type": "block_diagram"}',
         model="qwen2.5vl:7b",
-        latency_sec=1.25,
+        latency_sec=0.25,
+        prompt_tokens=80,
+        completion_tokens=15,
+    )
+    fig_response = VLMResponse(
+        content="Block: A | Parent Block: Top-Level | Details: src\nConnection: A -> B",
+        model="qwen2.5vl:7b",
+        latency_sec=1.0,
         prompt_tokens=120,
         completion_tokens=45,
         reasoning="Identified two blocks.",
     )
     cfg = _make_config()
-    sys_prompt, usr_prompt = get_prompts(
-        "hardware",
-        "figure",
+    sys_prompt, usr_prompt = get_figure_prompts(
+        "block_diagram",
         section_heading="Clock Tree",
         caption="Figure 1",
         surrounding_text="See diagram.",
@@ -67,7 +78,10 @@ def test_png2md_json_default_path_and_schema(tmp_path: Path) -> None:
 
     with (
         patch("pdf2md.png2md.load_config", return_value=cfg) as mock_load_config,
-        patch("pdf2md.png2md.VLMClient", return_value=_mock_client_context(response=response)),
+        patch(
+            "pdf2md.png2md.VLMClient",
+            return_value=_mock_client_context(response=[cls_response, fig_response]),
+        ),
     ):
         rc = main(
             [
@@ -102,19 +116,24 @@ def test_png2md_json_default_path_and_schema(tmp_path: Path) -> None:
     )
     assert data == {
         "cache_key": expected_key,
-        "content": "### Block Diagram\n- A -> B",
+        "content": (
+            "Shows interconnected functional blocks.\n\n"
+            "Block: A | Parent Block: Top-Level | Details: src\nConnection: A -> B"
+        ),
         "model": "qwen2.5vl:7b",
         "doc_type": "hardware",
         "prompt_version": PROMPT_VERSION,
         "kind": "figure",
         "latency_sec": 1.25,
-        "prompt_tokens": 120,
-        "completion_tokens": 45,
+        "prompt_tokens": 200,
+        "completion_tokens": 60,
         "reasoning": "Identified two blocks.",
         "error": None,
         "image_path": str(image_path),
         "system_prompt": sys_prompt,
         "user_prompt": usr_prompt,
+        "figure_type": "block_diagram",
+        "classification_reason": "Shows interconnected functional blocks.",
     }
 
 
@@ -198,3 +217,26 @@ def test_png2md_markdown_stdout_unchanged(tmp_path: Path, capsys) -> None:
     captured = capsys.readouterr()
     assert captured.out == "Hello **world**\n"
     assert not image_path.with_suffix(".json").exists()
+
+
+def test_png2md_noise_or_empty_skips_stage2_and_emits_notice(tmp_path: Path, capsys) -> None:
+    image_path = tmp_path / "blank.png"
+    image_path.write_bytes(b"png-data")
+
+    cls_response = VLMResponse(
+        content='{"reason": "Blank decorative border.", "type": "noise_or_empty"}',
+        model="qwen2.5vl:7b",
+        latency_sec=0.2,
+    )
+    mock_ctx = _mock_client_context(response=[cls_response])
+
+    with (
+        patch("pdf2md.png2md.load_config", return_value=_make_config()),
+        patch("pdf2md.png2md.VLMClient", return_value=mock_ctx),
+    ):
+        rc = main([str(image_path)])
+
+    assert rc == 0
+    captured = capsys.readouterr()
+    assert captured.out == "[noise_or_empty] Blank decorative border.\n"
+    assert mock_ctx.__enter__.return_value.transcribe_image.call_count == 1

@@ -221,6 +221,13 @@ model = "nemotron-3-550B"
     )
     assert env_override.api_format == "openai"
 
+    gemini_override = load_config(
+        config_path=cfg_file,
+        profile="home",
+        env={"PDF2MD_API_FORMAT": "gemini"},
+    )
+    assert gemini_override.api_format == "gemini"
+
     with pytest.raises(ConfigError, match="Invalid api_format"):
         load_config(config_path=cfg_file, profile="home", env={"PDF2MD_API_FORMAT": "anthropic"})
 

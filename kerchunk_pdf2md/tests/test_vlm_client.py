@@ -195,11 +195,23 @@ def test_transcribe_payload_penalties_ollama_and_vllm() -> None:
             vllm_resp = client.transcribe_image(
                 _make_probe_png(), system_prompt="sys", user_prompt="usr"
             )
+
+        gemini_cfg = _make_config(
+            api_format="gemini",
+            model="gemini-4-carbon",
+            frequency_penalty=0.4,
+            presence_penalty=0.2,
+            unload_after_ollama=False,
+        )
+        with VLMClient(gemini_cfg, client=http_client, backoff_base_sec=0.0) as client:
+            gemini_resp = client.transcribe_image(
+                _make_probe_png(), system_prompt="sys", user_prompt="usr"
+            )
     finally:
         http_client.close()
 
-    assert len(captured) == 2
-    (ollama_path, ollama_payload), (vllm_path, vllm_payload) = captured
+    assert len(captured) == 3
+    (ollama_path, ollama_payload), (vllm_path, vllm_payload), (gemini_path, gemini_payload) = captured
 
     assert ollama_path == "/api/chat"
     assert ollama_payload["stream"] is False
@@ -234,6 +246,12 @@ def test_transcribe_payload_penalties_ollama_and_vllm() -> None:
     assert vllm_resp.content == "vllm ok"
     assert vllm_resp.prompt_tokens == 30
     assert vllm_resp.completion_tokens == 12
+
+    assert gemini_path == "/v1/chat/completions"
+    assert "frequency_penalty" not in gemini_payload
+    assert "presence_penalty" not in gemini_payload
+    assert "options" not in gemini_payload
+    assert gemini_resp.content == "vllm ok"
 
 
 def test_ollama_check_and_empty_retry() -> None:
@@ -305,3 +323,61 @@ def test_thinking_flag_payload_ollama_and_openai() -> None:
     assert "reasoning_effort" not in captured[2][1]
     assert "chat_template_kwargs" not in captured[3][1]
     assert "think" not in captured[3][1]
+
+
+def test_json_schema_payload_ollama_and_openai() -> None:
+    captured: list[tuple[str, dict]] = []
+    schema = {
+        "type": "object",
+        "properties": {
+            "reason": {"type": "string"},
+            "type": {"type": "string", "enum": ["a", "b"]},
+        },
+        "required": ["reason", "type"],
+        "additionalProperties": False,
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        captured.append((request.url.path, body))
+        if request.url.path.endswith("/api/chat"):
+            return httpx.Response(
+                200,
+                json={"model": "qwen3-vl:8b", "message": {"role": "assistant", "content": "{}"}},
+            )
+        return httpx.Response(
+            200,
+            json={"model": "qwen3-vl:8b", "choices": [{"message": {"content": "{}"}}]},
+        )
+
+    http_client = httpx.Client(transport=httpx.MockTransport(handler))
+    try:
+        for api_format in ("ollama", "openai"):
+            cfg = _make_config(api_format=api_format, model="qwen3-vl:8b")
+            with VLMClient(cfg, client=http_client, backoff_base_sec=0.0) as client:
+                client.transcribe_image(
+                    _make_probe_png(),
+                    system_prompt="sys",
+                    user_prompt="usr",
+                    json_schema=schema,
+                    json_schema_name="figure_classification",
+                )
+    finally:
+        http_client.close()
+
+    assert len(captured) == 2
+    ollama_payload = captured[0][1]
+    openai_payload = captured[1][1]
+
+    assert ollama_payload["format"] == schema
+    assert "response_format" not in ollama_payload
+
+    assert openai_payload["response_format"] == {
+        "type": "json_schema",
+        "json_schema": {
+            "name": "figure_classification",
+            "strict": True,
+            "schema": schema,
+        },
+    }
+    assert "format" not in openai_payload

@@ -106,17 +106,16 @@ def test_convert_pdf_end_to_end_with_cache_and_ollama_unload(tmp_path: Path) -> 
         nonlocal chat_calls, unload_calls
         if request.url.path.endswith("/v1/chat/completions"):
             chat_calls += 1
+            body = json.loads(request.content.decode("utf-8"))
+            if body.get("response_format", {}).get("type") == "json_schema":
+                reply = '{"reason": "Clock tree block diagram.", "type": "block_diagram"}'
+            else:
+                reply = "- `PCLK` -> `UART_BRR[15:4]`\n\n| Sel | Clk |\n| --- | --- |\n| 0 | PCLK |"
             return httpx.Response(
                 200,
                 json={
                     "model": "qwen3.8:27b",
-                    "choices": [
-                        {
-                            "message": {
-                                "content": "- `PCLK` -> `UART_BRR[15:4]`\n\n| Sel | Clk |\n| --- | --- |\n| 0 | PCLK |"
-                            }
-                        }
-                    ],
+                    "choices": [{"message": {"content": reply}}],
                 },
             )
         if request.url.path.endswith("/api/generate"):
@@ -150,11 +149,12 @@ def test_convert_pdf_end_to_end_with_cache_and_ollama_unload(tmp_path: Path) -> 
             )
             assert res1.markdown_path.is_file()
             assert res1.manifest_path.is_file()
-            assert chat_calls == 2  # 1 vector figure (page 3) + 1 full-page diagram (page 4)
+            assert chat_calls == 3  # 2 calls for hardware figure (page 3) + 1 full-page diagram (page 4)
             assert unload_calls == 1
 
             md = res1.markdown_path.read_text(encoding="utf-8")
             assert "#### Figure 1-1: UART Clock Tree" in md
+            assert "Clock tree block diagram." in md
             assert "| Sel | Clk |" in md
 
             manifest = json.loads(res1.manifest_path.read_text(encoding="utf-8"))
@@ -171,7 +171,7 @@ def test_convert_pdf_end_to_end_with_cache_and_ollama_unload(tmp_path: Path) -> 
                 cache_dir=cache_dir,
                 vlm_client=vlm,
             )
-            assert chat_calls == 2
+            assert chat_calls == 3
             assert res2.assembly.manifest["cache_hits"] == 2
             assert res2.assembly.manifest["cache_misses"] == 0
     finally:

@@ -23,7 +23,7 @@ class ConfigError(ValueError):
     """Raised when configuration is invalid or cannot be resolved."""
 
 
-VALID_API_FORMATS = ("openai", "ollama")
+VALID_API_FORMATS = ("openai", "ollama", "gemini")
 
 DEFAULTS: dict[str, Any] = {
     "profile": "home",

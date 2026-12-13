@@ -1,4 +1,4 @@
-"""Vision LLM HTTP client supporting OpenAI (/v1/chat/completions) and Ollama (/api/chat)."""
+"""Vision LLM HTTP client supporting OpenAI/Gemini (/v1/chat/completions) and Ollama (/api/chat)."""
 
 from __future__ import annotations
 
@@ -183,6 +183,8 @@ class VLMClient:
         user_prompt: str,
         max_tokens: int | None = None,
         temperature: float | None = None,
+        json_schema: dict[str, Any] | None = None,
+        json_schema_name: str = "response",
     ) -> VLMResponse:
         """Send a base64-encoded PNG to the configured VLM chat endpoint and return the transcription."""
         b64_png = base64.b64encode(image_bytes).decode("ascii")
@@ -216,13 +218,13 @@ class VLMClient:
                     },
                 ],
             }
+            if json_schema is not None:
+                payload["format"] = json_schema
         else:
             url = f"{self.config.base_url.rstrip('/')}/chat/completions"
             payload = {
                 "model": self.config.model,
                 "temperature": effective_temp,
-                "frequency_penalty": self.config.frequency_penalty,
-                "presence_penalty": self.config.presence_penalty,
                 "max_tokens": effective_max_tokens,
                 "messages": [
                     {"role": "system", "content": system_prompt},
@@ -238,10 +240,22 @@ class VLMClient:
                     },
                 ],
             }
+            if self.config.api_format != "gemini":
+                payload["frequency_penalty"] = self.config.frequency_penalty
+                payload["presence_penalty"] = self.config.presence_penalty
             if self.config.repetition_penalty is not None:
                 payload["repetition_penalty"] = self.config.repetition_penalty
             if not self.config.thinking:
                 payload["chat_template_kwargs"] = {"enable_thinking":False}
+            if json_schema is not None:
+                payload["response_format"] = {
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": json_schema_name,
+                        "strict": True,
+                        "schema": json_schema,
+                    },
+                }
 
         last_error: Exception | None = None
         empty_attempts = 0

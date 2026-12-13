@@ -72,6 +72,7 @@ def assemble_document(
     *,
     transcriptions: dict[str, str],
     failures: dict[str, str],
+    skipped_items: set[str] | None = None,
     mode: str,
     doc_type: str,
     model_id: str,
@@ -82,11 +83,13 @@ def assemble_document(
 ) -> AssemblyResult:
     """Splice Phase 2 VLM transcriptions into Phase 1 Markdown and build the audit manifest."""
     item_by_id: dict[str, VLMWorkItem] = {item.item_id: item for item in extraction.vlm_items}
+    skipped = skipped_items or set()
 
     page_blocks: list[str] = []
     triage_counts = {"text_only": 0, "hybrid_figures": 0, "full_page_vlm": 0}
     total_tables = 0
     transcribed_figures = 0
+    skipped_noise = 0
     failed_records: list[dict[str, Any]] = []
 
     for page in extraction.pages:
@@ -96,7 +99,10 @@ def assemble_document(
         md = page.markdown
         for item in page.vlm_items:
             token = f"{{{{VLM_ITEM:{item.item_id}}}}}"
-            if item.item_id in failures:
+            if item.item_id in skipped:
+                replacement = ""
+                skipped_noise += 1
+            elif item.item_id in failures:
                 reason = failures[item.item_id]
                 replacement = _format_failed_marker(item, reason)
                 failed_records.append(
@@ -166,6 +172,7 @@ def assemble_document(
         "triage_counts": triage_counts,
         "table_count": total_tables,
         "figure_count": transcribed_figures,
+        "skipped_noise": skipped_noise,
         "vlm_work_items": len(item_by_id),
         "cache_hits": cache_hits,
         "cache_misses": cache_misses,

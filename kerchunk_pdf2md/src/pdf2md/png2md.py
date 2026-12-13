@@ -14,7 +14,8 @@ from pdf2md import __version__
 from pdf2md.assembler import _sanitize_vlm_markdown
 from pdf2md.cache import VLMCacheEntry, compute_cache_key
 from pdf2md.config import ConfigError, load_config
-from pdf2md.prompts import PROMPT_VERSION, get_prompts
+from pdf2md.prompts import PROMPT_VERSION
+from pdf2md.transcriber import transcribe_item
 from pdf2md.vlm_client import VLMClient, VLMError
 
 
@@ -97,14 +98,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"Configuration error: {exc}", file=sys.stderr)
         return 2
 
-    system_prompt, user_prompt = get_prompts(
-        args.doc_type,
-        args.kind,
-        section_heading=args.section,
-        caption=args.caption,
-        surrounding_text=args.context,
-    )
-
     image_bytes = image_path.read_bytes()
     cache_key = compute_cache_key(
         image_bytes,
@@ -118,10 +111,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         with VLMClient(config) as client:
             try:
-                response = client.transcribe_image(
+                result = transcribe_item(
+                    client,
                     image_bytes,
-                    system_prompt=system_prompt,
-                    user_prompt=user_prompt,
+                    doc_type=args.doc_type,
+                    kind=args.kind,
+                    section_heading=args.section,
+                    caption=args.caption,
+                    surrounding_text=args.context,
                 )
             finally:
                 if config.unload_after_ollama:
@@ -141,8 +138,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 reasoning=exc.reasoning,
                 error=str(exc),
                 image_path=str(image_path),
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
             )
             _write_json_entry(json_out_path, error_entry)
         print(f"VLM error: {exc}", file=sys.stderr)
@@ -151,24 +146,34 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.json:
         entry = VLMCacheEntry(
             cache_key=cache_key,
-            content=response.content,
-            model=response.model,
+            content=result.content,
+            model=result.model,
             doc_type=args.doc_type,
             prompt_version=PROMPT_VERSION,
             kind=args.kind,
-            latency_sec=response.latency_sec,
-            prompt_tokens=response.prompt_tokens,
-            completion_tokens=response.completion_tokens,
-            reasoning=response.reasoning,
+            latency_sec=result.latency_sec,
+            prompt_tokens=result.prompt_tokens,
+            completion_tokens=result.completion_tokens,
+            reasoning=result.reasoning,
             error=None,
             image_path=str(image_path),
-            system_prompt=system_prompt,
-            user_prompt=user_prompt,
+            system_prompt=result.system_prompt,
+            user_prompt=result.user_prompt,
+            figure_type=result.figure_type,
+            classification_reason=result.classification_reason,
         )
         _write_json_entry(json_out_path, entry)
         return 0
 
-    markdown = _sanitize_vlm_markdown(response.content) + "\n"
+    if result.figure_type == "noise_or_empty":
+        notice = (
+            f"[noise_or_empty] {result.classification_reason}"
+            if result.classification_reason
+            else "[noise_or_empty]"
+        )
+        markdown = notice + "\n"
+    else:
+        markdown = _sanitize_vlm_markdown(result.content) + "\n"
 
     if args.output:
         out_path = Path(args.output)

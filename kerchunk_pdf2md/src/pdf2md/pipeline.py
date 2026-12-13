@@ -15,7 +15,8 @@ from pdf2md.cache import VLMCache, VLMCacheEntry, compute_cache_key
 from pdf2md.config import VLMConfig
 from pdf2md.extractor import VLMWorkItem, extract_pdf
 from pdf2md.progress import ProgressBar
-from pdf2md.prompts import PROMPT_VERSION, DocType, get_prompts
+from pdf2md.prompts import PROMPT_VERSION, DocType
+from pdf2md.transcriber import transcribe_item
 from pdf2md.vlm_client import VLMClient, VLMError
 
 logger = logging.getLogger(__name__)
@@ -80,6 +81,7 @@ def convert_pdf(
     # Phase 2: Batched VLM transcription with content-addressed caching
     transcriptions: dict[str, str] = {}
     failures: dict[str, str] = {}
+    skipped_items: set[str] = set()
     cache_hits = 0
     cache_misses = 0
 
@@ -114,8 +116,12 @@ def convert_pdf(
                     items[0].image_path,
                     cache._entry_path(key),
                 )
-                for item in items:
-                    transcriptions[item.item_id] = cached.content
+                if cached.figure_type == "noise_or_empty":
+                    for item in items:
+                        skipped_items.add(item.item_id)
+                else:
+                    for item in items:
+                        transcriptions[item.item_id] = cached.content
             else:
                 pending_keys.append(key)
 
@@ -151,15 +157,8 @@ def convert_pdf(
             owns_client = vlm_client is None
             client = vlm_client if vlm_client is not None else VLMClient(config)
             try:
-                def _run_one(key: str) -> tuple[str, str | None, str | None]:
+                def _run_one(key: str) -> tuple[str, str | None, str | None, bool]:
                     rep_item = key_to_items[key][0]
-                    sys_prompt, usr_prompt = get_prompts(
-                        doc_type,
-                        rep_item.kind,
-                        section_heading=rep_item.section_heading,
-                        caption=rep_item.caption,
-                        surrounding_text=rep_item.surrounding_text,
-                    )
                     try:
                         logger.debug(
                             "Submitting VLM image (page %d, kind=%s, reason=%s): %s -> %s",
@@ -169,29 +168,36 @@ def convert_pdf(
                             rep_item.image_path,
                             cache._entry_path(key),
                         )
-                        resp = client.transcribe_image(
+                        result = transcribe_item(
+                            client,
                             key_to_bytes[key],
-                            system_prompt=sys_prompt,
-                            user_prompt=usr_prompt,
+                            doc_type=doc_type,
+                            kind=rep_item.kind,
+                            section_heading=rep_item.section_heading,
+                            caption=rep_item.caption,
+                            surrounding_text=rep_item.surrounding_text,
                         )
                         entry = VLMCacheEntry(
                             cache_key=key,
-                            content=resp.content,
-                            model=resp.model,
+                            content=result.content,
+                            model=result.model,
                             doc_type=doc_type,
                             prompt_version=PROMPT_VERSION,
                             kind=rep_item.kind,
-                            latency_sec=resp.latency_sec,
-                            prompt_tokens=resp.prompt_tokens,
-                            completion_tokens=resp.completion_tokens,
-                            reasoning=resp.reasoning,
+                            latency_sec=result.latency_sec,
+                            prompt_tokens=result.prompt_tokens,
+                            completion_tokens=result.completion_tokens,
+                            reasoning=result.reasoning,
                             image_path=str(rep_item.image_path),
-                            system_prompt=sys_prompt,
-                            user_prompt=usr_prompt,
+                            system_prompt=result.system_prompt,
+                            user_prompt=result.user_prompt,
+                            figure_type=result.figure_type,
+                            classification_reason=result.classification_reason,
                         )
                         cache.put(entry)
-                        key_status[key] = ("ok", resp.latency_sec)
-                        return key, resp.content, None
+                        is_noise = result.figure_type == "noise_or_empty"
+                        key_status[key] = ("skipped" if is_noise else "ok", result.latency_sec)
+                        return key, result.content, None, is_noise
                     except VLMError as exc:
                         logger.error(
                             "VLM failed for page %d item %s: %s",
@@ -212,12 +218,10 @@ def convert_pdf(
                             reasoning=exc.reasoning,
                             error=str(exc),
                             image_path=str(rep_item.image_path),
-                            system_prompt=sys_prompt,
-                            user_prompt=usr_prompt,
                         )
                         cache.put(failed_entry)
                         key_status[key] = ("failed", exc.latency_sec)
-                        return key, None, str(exc)
+                        return key, None, str(exc), False
 
                 with (
                     ProgressBar(
@@ -230,9 +234,12 @@ def convert_pdf(
                 ):
                     futures = [pool.submit(_run_one, key) for key in pending_keys]
                     for fut in as_completed(futures):
-                        key, content, err = fut.result()
+                        key, content, err, is_noise = fut.result()
                         cache_misses += 1
-                        if content is not None:
+                        if is_noise:
+                            for item in key_to_items[key]:
+                                skipped_items.add(item.item_id)
+                        elif content is not None:
                             for item in key_to_items[key]:
                                 transcriptions[item.item_id] = content
                         else:
@@ -256,6 +263,7 @@ def convert_pdf(
         extraction,
         transcriptions=transcriptions,
         failures=failures,
+        skipped_items=skipped_items,
         mode=mode,
         doc_type=doc_type,
         model_id=config.model,
