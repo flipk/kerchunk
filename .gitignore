@@ -4,7 +4,6 @@ __pycache__
 /opencode.json*
 /kerchunk.toml
 /TODO.txt
-TEST_SESSION.html
-WINDOWS_TODO.html
 /venv
 /docs
+/png_test
