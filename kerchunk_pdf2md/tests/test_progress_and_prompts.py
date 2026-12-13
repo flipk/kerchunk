@@ -125,6 +125,14 @@ class TestPrompts:
         assert "RDP[7:0]" in sys_p
         assert "sub-rows" in sys_p
 
+    def test_single_stage_hardware_figure_prompt(self) -> None:
+        sys_p, usr_p = get_prompts("hardware", "figure", two_stage=False, caption="Figure 2")
+        assert "Caption: Figure 2" in usr_p
+        assert "Transcribe" in usr_p
+        assert "[noise_or_empty]" in sys_p
+        assert "Do NOT count cells horizontally" in sys_p
+        assert "[unclear]" in sys_p
+
 
 def test_find_local_context_strips_bit_header_rows() -> None:
     from pdf2md.extractor import _find_local_context

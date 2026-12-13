@@ -176,6 +176,7 @@ def convert_pdf(
                             section_heading=rep_item.section_heading,
                             caption=rep_item.caption,
                             surrounding_text=rep_item.surrounding_text,
+                            two_stage=config.two_stage,
                         )
                         entry = VLMCacheEntry(
                             cache_key=key,

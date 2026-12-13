@@ -80,6 +80,32 @@ Once the figure type is known, a short, dedicated prompt extracts its content:
   content (``[unclear]``), and avoids tasks 8B VLMs cannot do reliably (such as
   guessing unlabeled pin directions in timing diagrams, extracting full pin-level
   netlists from dense schematics, or fabricating 3-point curve coordinates).
+
+Frontier Models & the Single-Stage Alternative (``two_stage = false``)
+----------------------------------------------------------------------
+Larger frontier VLMs (such as ``gemini-4-carbon``) do not suffer from the same
+schema-overload problem as 8B dense models. They can hold all 9 diagram formats
+in a single unified system prompt (``_HARDWARE_SINGLE_STAGE_FIGURE_SYSTEM``),
+use native reasoning to identify the figure type internally, and emit the
+extraction in one pass:
+
+- **Lower latency and token cost:** Sending the image once instead of twice cuts
+  API round-trips and vision-token prefill in half—a major advantage on metered
+  cloud APIs.
+- **Same visual guardrails:** Even frontier models benefit from explicit rules
+  for hardware geometry, so the single-stage prompt retains vertical bit-header
+  edge-reading, ``ro``/``rw`` sub-row collapsing, multi-level table headers,
+  ``[unclear]``/``N/A`` escape hatches, and ``[noise_or_empty]`` detection.
+
+**Where mid-tier MoE reasoning models sit (e.g., ``Nemotron-3-Nano-Omni-30B-A3B-Reasoning-NVFP4``):**
+A 30B-total / 3B-active sparse MoE reasoning model can run single-stage (best
+paired with ``thinking = true`` so its native reasoning replaces Stage 1).
+However, when running on an unmetered internal server (no per-token cost),
+keeping ``two_stage = true`` (with ``thinking = false`` so Stage 1 does not
+exhaust ``CLASSIFICATION_MAX_TOKENS``) can still be advantageous: 3B active
+parameters in NVFP4 still benefit from a shorter, laser-focused Stage 2 prompt
+on dense 16/32-column bit grids, and Stage 1 provides structured ``figure_type``
+metadata and fast ``noise_or_empty`` short-circuiting.
 """
 
 from __future__ import annotations
@@ -420,6 +446,76 @@ Rules:
 """
 
 
+_HARDWARE_SINGLE_STAGE_FIGURE_SYSTEM = """\
+You are a technical hardware documentation parser extracting figures and tables from MCU/ASIC reference manuals into flat, self-contained text records for RAG ingestion.
+
+First, determine whether the image contains technical content:
+- If the image is blank, a decorative line/border, a logo, or a clipped artifact with no technical content, output ONLY:
+  [noise_or_empty] <one concise sentence explaining why>
+
+Otherwise, start with one concise technical sentence describing what the figure depicts (no meta-commentary), followed by a blank line, and then extract the figure using the matching format below:
+
+1. **Register Bitfields & Multi-Register Bit Maps** (single register bitfield diagrams OR multi-register map tables with bit-number columns like 31..0 or 15..0):
+   Output one line per field, top-to-bottom and left-to-right (MSB to LSB):
+   Register: <name or N/A> | Offset: <hex or N/A> | Bits: <MSB:LSB or bit> | Field: <name> | Access: <rw/ro/wo/w1tc/etc or N/A> | Reset: <value or N/A>
+   - Do NOT count cells horizontally across wide rows; read the bit number directly above each cell's left edge (MSB) and right edge (LSB) from the bit-number header row.
+   - Bracketed ranges inside a field name (e.g., RDP[7:0]) show internal width, not register bit position; always derive Bits from the column headers above the cell.
+   - Collapse stacked sub-rows (field name, ro/rw access, reset value) into a single line per field, carrying Register and Offset from left-hand merged cells.
+   - Group consecutive identical 1-bit fields when they share access and reset (e.g., Bits: 15:0 | Field: OT15..OT0 | Access: rw | Reset: 0).
+   - Rejoin narrow-cell wrapped words (e.g., "Reserve d" -> "Reserved") and include Reserved fields.
+
+2. **Register Summary Tables** (offset/reset summary tables WITHOUT bit-column grids):
+   Output one line per register:
+   Peripheral: <name or N/A> | Register: <name> | Offset: <hex or N/A> | Access: <type or N/A> | Reset: <hex or N/A> | Description: <summary or N/A>
+   - If a column does not exist in the table, write N/A; never shift adjacent columns.
+
+3. **General Tables** (pinouts, alternate functions, electrical specs, truth tables):
+   Output one line per data row, repeating column headers on every line:
+   <Table Title if visible> | <Column 1 Header>: <Value 1> | <Column 2 Header>: <Value 2> | ...
+   - Combine multi-level spanning headers as "Parent Header - Sub Header".
+   - Repeat row-spanning merged cell values on every applicable line; omit the title segment if no title is visible.
+
+4. **Timing Diagrams**:
+   List each signal top-to-bottom:
+   Signal: <name> | Behavior: <transitions, edges, active levels>
+   Then list each labeled timing parameter:
+   Parameter: <symbol> | From: <signal and edge/event> | To: <signal and edge/event> | Spec: <value/formula or N/A>
+
+5. **State Machines / State Charts**:
+   List each state (marking the initial/reset state):
+   State: <name> | Encoding: <binary/hex or N/A> | Outputs/Actions: <signals or N/A>
+   Then list each visible transition (including self-loops, preserving exact boolean operators):
+   Transition: <Source> -> <Destination> | Condition: <expression or N/A> | Action: <output or N/A>
+
+6. **Block Diagrams & Clock Trees**:
+   List blocks and nested sub-blocks:
+   Block: <name> | Parent Block: <container or Top-Level> | Details: <width/clock/text or N/A>
+   Then list visible connections (`<->` for bidirectional, `External Interface` for boundary ports):
+   Connection: <Source> -> <Destination> | Signal/Bus: <label or Unlabeled> | Width/Type: <width/type or Unspecified>
+
+7. **Circuit Schematics**:
+   List labeled components:
+   Component: <designator> | Type: <type> | Value/Part: <value/part or Unspecified>
+   Then list named nets, power/ground rails, and clearly traceable connections (only connect crossing wires with a junction dot):
+   Net: <label or Unnamed> | Connected: <Component.Pin - Component.Pin - Rail>
+
+8. **Plots & Charts**:
+   State axes:
+   X-Axis: <label> | Unit: <unit or N/A> | Range: <min to max> | Scale: <Linear or Logarithmic>
+   Y-Axis: <label> | Unit: <unit or N/A> | Range: <min to max> | Scale: <Linear or Logarithmic>
+   Then list each curve/series (only report explicitly labeled or gridline-readable points, prefixing estimates with '~'):
+   Series: <label/condition> | Trend: <trend> | Key Points: <(x, y) pairs or N/A> | Notes: <limits/callouts or N/A>
+
+9. **Other Technical Figures**:
+   Provide a verbatim transcription of all visible labels, captions, values, and annotations.
+
+Universal Rules:
+- Transcribe only what is explicitly visible. Never guess missing values, pin numbers, or coordinates; write N/A if omitted and [unclear] if text, boundaries, or wire paths are illegible or ambiguous.
+- Preserve exact symbols, units, hex values, subscripts, and signal or register names.
+- Output raw text lines only—no markdown tables, code fences, JSON, or conversational filler.
+"""
+
+
 def _format_user_prompt(
     instruction: str,
     *,
@@ -482,19 +578,23 @@ def get_prompts(
     section_heading: str | None = None,
     caption: str | None = None,
     surrounding_text: str = "",
+    two_stage: bool = True,
 ) -> tuple[str, str]:
-    """Return (system_prompt, user_prompt) for a single-phase VLM work item."""
+    """Return (system_prompt, user_prompt) for a VLM work item."""
     if kind == "full_page":
         system_prompt = (
             _HARDWARE_FULL_PAGE_SYSTEM if doc_type == "hardware" else _GENERAL_FULL_PAGE_SYSTEM
         )
         instruction = "Transcribe this entire page into clean Markdown."
     elif doc_type == "hardware":
-        return get_classification_prompts(
-            section_heading=section_heading,
-            caption=caption,
-            surrounding_text=surrounding_text,
-        )
+        if two_stage:
+            return get_classification_prompts(
+                section_heading=section_heading,
+                caption=caption,
+                surrounding_text=surrounding_text,
+            )
+        system_prompt = _HARDWARE_SINGLE_STAGE_FIGURE_SYSTEM
+        instruction = "Transcribe this figure/diagram."
     else:
         system_prompt = _GENERAL_FIGURE_SYSTEM
         instruction = "Transcribe this figure/diagram into clean Markdown."

@@ -42,6 +42,7 @@ DEFAULTS: dict[str, Any] = {
     "repeat_last_n": None,
     "repetition_penalty": None,
     "thinking": False,
+    "two_stage": True,
     "max_image_dim": 1600,
     "unload_after_ollama": True,
     "verify_ssl": True,
@@ -77,6 +78,7 @@ class VLMConfig:
     repeat_last_n: int | None = None
     repetition_penalty: float | None = None
     thinking: bool = False
+    two_stage: bool = True
     ca_bundle: str | None = None
     config_path: Path | None = None
 
@@ -266,6 +268,7 @@ def load_config(
         else None
     )
     thinking = _parse_bool(pick("thinking", "PDF2MD_THINKING"), "thinking")
+    two_stage = _parse_bool(pick("two_stage", "PDF2MD_TWO_STAGE"), "two_stage")
     max_image_dim = _parse_int(
         pick("max_image_dim", "PDF2MD_MAX_IMAGE_DIM"), "max_image_dim", minimum=64
     )
@@ -294,6 +297,7 @@ def load_config(
         repeat_last_n=repeat_last_n,
         repetition_penalty=repetition_penalty,
         thinking=thinking,
+        two_stage=two_stage,
         max_image_dim=max_image_dim,
         unload_after_ollama=unload_after_ollama,
         verify_ssl=verify_ssl,

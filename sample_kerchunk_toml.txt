@@ -50,6 +50,8 @@ workers = 1
 timeout_sec = 180
 max_retries = 1
 thinking = true
+# Frontier models handle all diagram types in a single unified pass
+two_stage = false
 max_image_dim = 2048
 # not our server, don't command unload.
 unload_after_ollama = false
@@ -81,6 +83,8 @@ presence_penalty = 0.2
 repeat_penalty = 1.10
 # Ollama lookback window (default 64; -1 for full context)
 repeat_last_n = 512
+# Two-stage classify -> extract pipeline for smaller local VLMs
+two_stage = true
 max_image_dim = 1600
 # Frees GPU VRAM after Phase 2 via Ollama keep_alive=0
 unload_after_ollama = true
@@ -123,6 +127,8 @@ repetition_penalty = 1.10
 # false sends chat_template_kwargs enable_thinking=false;
 # true uses server/model default
 thinking = false
+# Keep two-stage enabled on work server (no per-token cost)
+two_stage = true
 max_image_dim = 2048
 # not our server, don't command unload.
 unload_after_ollama = false

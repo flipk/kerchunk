@@ -119,6 +119,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     section_heading=args.section,
                     caption=args.caption,
                     surrounding_text=args.context,
+                    two_stage=config.two_stage,
                 )
             finally:
                 if config.unload_after_ollama:

@@ -240,3 +240,54 @@ def test_png2md_noise_or_empty_skips_stage2_and_emits_notice(tmp_path: Path, cap
     captured = capsys.readouterr()
     assert captured.out == "[noise_or_empty] Blank decorative border.\n"
     assert mock_ctx.__enter__.return_value.transcribe_image.call_count == 1
+
+
+def test_png2md_single_stage_uses_one_call_and_handles_noise(tmp_path: Path, capsys) -> None:
+    image_path = tmp_path / "fig.png"
+    image_path.write_bytes(b"png-data")
+
+    cfg = VLMConfig(
+        profile="home",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        model="gemini-4-carbon",
+        api_key="dummy",
+        workers=1,
+        timeout_sec=180.0,
+        max_image_dim=2048,
+        verify_ssl=True,
+        unload_after_ollama=False,
+        api_format="gemini",
+        two_stage=False,
+    )
+    resp = VLMResponse(
+        content="Bitfield layout of GPIOx_MODER.\n\nRegister: GPIOx_MODER | Offset: 0x00 | Bits: 31:30 | Field: MODER15[1:0] | Access: rw | Reset: 0x0",
+        model="gemini-4-carbon",
+        latency_sec=0.8,
+    )
+    mock_ctx = _mock_client_context(response=[resp])
+
+    with (
+        patch("pdf2md.png2md.load_config", return_value=cfg),
+        patch("pdf2md.png2md.VLMClient", return_value=mock_ctx),
+    ):
+        rc = main([str(image_path)])
+
+    assert rc == 0
+    assert mock_ctx.__enter__.return_value.transcribe_image.call_count == 1
+    assert "GPIOx_MODER" in capsys.readouterr().out
+
+    noise_resp = VLMResponse(
+        content="[noise_or_empty] Decorative page header rule.",
+        model="gemini-4-carbon",
+        latency_sec=0.3,
+    )
+    noise_ctx = _mock_client_context(response=[noise_resp])
+    with (
+        patch("pdf2md.png2md.load_config", return_value=cfg),
+        patch("pdf2md.png2md.VLMClient", return_value=noise_ctx),
+    ):
+        rc2 = main([str(image_path)])
+
+    assert rc2 == 0
+    assert noise_ctx.__enter__.return_value.transcribe_image.call_count == 1
+    assert capsys.readouterr().out == "[noise_or_empty] Decorative page header rule.\n"

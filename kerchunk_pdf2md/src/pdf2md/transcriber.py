@@ -102,9 +102,10 @@ def transcribe_item(
     section_heading: str | None = None,
     caption: str | None = None,
     surrounding_text: str = "",
+    two_stage: bool = True,
 ) -> TranscriptionResult:
-    """Transcribe an image using two-phase decoding for hardware figures or single-phase otherwise."""
-    if doc_type == "hardware" and kind == "figure":
+    """Transcribe an image using two-phase decoding for hardware figures (when enabled) or single-phase otherwise."""
+    if doc_type == "hardware" and kind == "figure" and two_stage:
         cls_sys, cls_usr = get_classification_prompts(
             section_heading=section_heading,
             caption=caption,
@@ -165,12 +166,28 @@ def transcribe_item(
         section_heading=section_heading,
         caption=caption,
         surrounding_text=surrounding_text,
+        two_stage=False,
     )
     resp = client.transcribe_image(
         image_bytes,
         system_prompt=sys_prompt,
         user_prompt=usr_prompt,
     )
+    stripped = resp.content.strip()
+    if doc_type == "hardware" and kind == "figure" and stripped.startswith("[noise_or_empty]"):
+        reason = stripped[len("[noise_or_empty]") :].strip() or None
+        return TranscriptionResult(
+            content="",
+            model=resp.model,
+            latency_sec=resp.latency_sec,
+            prompt_tokens=resp.prompt_tokens,
+            completion_tokens=resp.completion_tokens,
+            reasoning=resp.reasoning,
+            system_prompt=sys_prompt,
+            user_prompt=usr_prompt,
+            figure_type="noise_or_empty",
+            classification_reason=reason,
+        )
     return TranscriptionResult(
         content=resp.content,
         model=resp.model,

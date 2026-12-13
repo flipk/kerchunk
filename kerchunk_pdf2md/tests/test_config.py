@@ -268,3 +268,40 @@ thinking = false
 
     with pytest.raises(ConfigError, match="Invalid boolean value for thinking"):
         load_config(config_path=cfg_file, profile="home", env={"PDF2MD_THINKING": "maybe"})
+
+
+def test_two_stage_flag_from_toml_env_and_validation(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text(
+        """
+default_profile = "home"
+
+[profiles.home.vlm]
+api_format = "gemini"
+base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
+model = "gemini-4-carbon"
+two_stage = false
+
+[profiles.work.vlm]
+api_format = "openai"
+base_url = "https://llm.internal/v1"
+model = "nemotron3_omni_VL_nvfp4"
+""",
+        encoding="utf-8",
+    )
+
+    home = load_config(config_path=cfg_file, profile="home", env={})
+    assert home.two_stage is False
+
+    work = load_config(config_path=cfg_file, profile="work", env={})
+    assert work.two_stage is True
+
+    env_override = load_config(
+        config_path=cfg_file,
+        profile="home",
+        env={"PDF2MD_TWO_STAGE": "true"},
+    )
+    assert env_override.two_stage is True
+
+    with pytest.raises(ConfigError, match="Invalid boolean value for two_stage"):
+        load_config(config_path=cfg_file, profile="home", env={"PDF2MD_TWO_STAGE": "sometimes"})
