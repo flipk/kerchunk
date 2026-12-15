@@ -35,7 +35,7 @@ python3 -m venv venv
 source venv/bin/activate
 pip install --upgrade pip
 
-# Install the MCP server and CLI (provides the `kerchunk` and `kerchunk-cli` commands)
+# Install the MCP server, daemon, and CLI (provides `kerchunk`, `kerchunk-daemon`, and `kerchunk-cli`)
 pip install -e ./kerchunk_mcp
 
 # Install the PDF-to-Markdown converter (provides the `pdf2md` and `png2md` commands)
@@ -75,20 +75,34 @@ pip install -e "./kerchunk_pdf2md[dev]"
 | `index_status` | Reports code and documentation indexing progress, file/chunk counts, database paths, and active model configuration. |
 | `perf_stats` | Reports live in-memory timing breakdowns (model vs. DuckDB I/O vs. Python CPU), p95 latencies, and indexing throughput; accepts `reset=True` to clear stats. |
 
+### Background Daemon Architecture (`kerchunk-daemon`)
+
+`kerchunk` separates storage/indexing from client transports using a single per-repository background daemon (`kerchunk-daemon`):
+
+- **Single DuckDB Owner:** The daemon owns `.kerchunk/index.duckdb`, `.kerchunk/docs.duckdb`, the `watchdog` file watcher (`RepoIndexer`), the inference HTTP client, and in-memory telemetry (`MetricsRegistry`).
+- **Concurrent MCP & CLI Access:** Both the `kerchunk` MCP server and `kerchunk-cli` act as thin IPC clients over a private (`0o600`) Unix domain socket, allowing multiple MCP sessions and CLI commands to query and scan the same repository concurrently without DuckDB lock conflicts.
+- **Socket & Lock Lifecycle:**
+  - By default, the socket is placed at `$XDG_RUNTIME_DIR/kerchunk/<hash>.sock` (falling back to `/tmp/kerchunk-<uid>/<hash>.sock`)—hashed from the `.kerchunk/` directory path—so deeply nested repositories never exceed the OS `AF_UNIX` path length limit. Override with `KERCHUNK_SOCKET_PATH`.
+  - Single-instance mutual exclusion is enforced via `fcntl.flock` on `.kerchunk/daemon.lock`, with the daemon PID recorded in `.kerchunk/daemon.pid`.
+  - The daemon is started automatically by the MCP server (`kerchunk`) and by `kerchunk-cli scan` / `kerchunk-cli daemon start`. Closing an MCP session leaves the shared daemon running; stop it explicitly with `kerchunk-cli daemon stop`.
+
 ### Standalone CLI (`kerchunk-cli`)
 
-`kerchunk_mcp` also installs `kerchunk-cli`, a command-line interface for scanning/indexing a repository into `.kerchunk/` and querying an existing `.kerchunk/` database directly without starting the MCP server or background file watcher. It uses the same `kerchunk.toml` configuration (and `KERCHUNK_*` environment variable overrides) as the MCP server.
+`kerchunk_mcp` also installs `kerchunk-cli`, a command-line interface for scanning, querying, and managing the background daemon over its Unix domain socket. It uses the same `kerchunk.toml` configuration (and `KERCHUNK_*` environment variable overrides) as the MCP server.
 
 #### Subcommands
 
 | Subcommand | Description | Options |
 | --- | --- | --- |
-| `scan` *(alias: `index`)* | Perform a foreground initial or incremental scan of the repository, populating/updating `.kerchunk/` and printing live progress to `stdout`. | *(none)* |
+| `scan` *(alias: `index`)* | Perform a foreground initial or incremental scan of the repository via the daemon, populating/updating `.kerchunk/`. | `--timeout SECS` (default: `600`) |
 | `search-code <query>` | Hybrid semantic + lexical AST-aware code search. | `--limit N` (default: `8`), `--language LANG`, `--path-prefix PREFIX` |
 | `search-docs <query>` | Hybrid semantic + lexical Markdown documentation search. | `--limit N` (default: `8`), `--path-prefix PREFIX`, `--section SUBSTR` |
 | `code-research <question>` | Multi-hop architectural code research (requires a configured chat model). | `--max-hops N` (default: `2`), `--language LANG`, `--path-prefix PREFIX` |
 | `doc-research <question>` | Multi-hop technical documentation research (requires a configured chat model). | `--max-hops N` (default: `2`), `--path-prefix PREFIX` |
-| `status` | Show indexed file/chunk counts, database paths, and active model configuration. | *(none)* |
+| `status` | Show indexed file/chunk counts, scan completion state, and active model configuration. | *(none)* |
+| `daemon start` | Start the background daemon server for the repository if not already running. | *(none)* |
+| `daemon status` | Show daemon running state, PID, uptime, indexed counts, and socket path (never auto-starts). | *(none)* |
+| `daemon stop` | Gracefully stop the running background daemon and clean up stale PID/socket files (never auto-starts). | *(none)* |
 
 #### Global Options
 
@@ -97,15 +111,15 @@ pip install -e "./kerchunk_pdf2md[dev]"
 | `--config PATH` | Explicit path to `kerchunk.toml` (default: `KERCHUNK_CONFIG`, `<root>/kerchunk.toml`, `./kerchunk.toml`, or `~/.config/kerchunk/kerchunk.toml`). |
 | `--profile NAME` | Named profile from `kerchunk.toml` (default: `KERCHUNK_PROFILE` or `default_profile`). |
 | `--root PATH` | Repository root directory containing `.kerchunk/` (default: `KERCHUNK_ROOT_DIR` or current working directory). |
-| `--db-dir PATH` | Explicit path to a `.kerchunk/` directory (overrides `--root` for database lookup). |
-| `--json` | Output structured JSON (supported by `scan`, `search-code`, `search-docs`, and `status`). |
+| `--db-dir PATH` | Explicit path to a `.kerchunk/` directory (overrides `--root` and `KERCHUNK_DB_DIR` for database lookup). |
+| `--json` | Output structured JSON (supported by `scan`, `search-code`, `search-docs`, `status`, `daemon start`, and `daemon status`). |
 | `--timing` | Append a timing breakdown footer to text output. |
 | `-v, --verbose` | Enable debug logging to `stderr`. |
 
 #### Examples
 
 ```bash
-# Run an initial (or incremental) scan of the current repository with live progress
+# Run an initial (or incremental) scan of the current repository
 kerchunk-cli scan
 
 # Scan a specific repository root
@@ -114,17 +128,21 @@ kerchunk-cli --root /path/to/repo scan
 # Check index counts and active model configuration
 kerchunk-cli status
 
+# Manage the background daemon
+kerchunk-cli daemon status
+kerchunk-cli daemon stop
+
 # Search code with language and path filters
 kerchunk-cli search-code "reranker retry logic" --language python --limit 5
 
-# Search documentation and output JSON
+# Search documentation and output structured JSON hits
 kerchunk-cli --json search-docs "reset value" --section "Registers"
 
 # Run multi-hop research against a specific repo root
 kerchunk-cli --root /path/to/repo code-research "How does incremental re-indexing work?"
 ```
 
-> **Note:** `kerchunk-cli` and the `kerchunk` MCP server share the same DuckDB database lock and cannot run against the same repository at the same time. Stop any running `kerchunk` MCP server for the target repository before scanning or querying with `kerchunk-cli` (and wait for `kerchunk-cli scan` to finish before starting the MCP server).
+> **Note:** `kerchunk-cli` and the `kerchunk` MCP server communicate through the same background daemon and can run concurrently against the same repository without DuckDB lock conflicts. Read-only query commands (`status`, `search-*`, `*-research`) will not create `.kerchunk/` in an unindexed directory—run `kerchunk-cli scan` or `kerchunk-cli daemon start` first.
 
 ### Model Requirements
 
@@ -152,6 +170,9 @@ Environment variables can still override any `kerchunk.toml` setting:
 | --- | --- | --- |
 | `KERCHUNK_CONFIG` | *(auto-discovered)* | Explicit path to `kerchunk.toml`. |
 | `KERCHUNK_PROFILE` | `default_profile` / `home` | Named profile to select from `kerchunk.toml`. |
+| `KERCHUNK_ROOT_DIR` | *(current directory)* | Repository root directory to index and query. |
+| `KERCHUNK_DB_DIR` | `<root>/.kerchunk` | Explicit directory for DuckDB files, PID file, lock file, and log file. |
+| `KERCHUNK_SOCKET_PATH` | `$XDG_RUNTIME_DIR/kerchunk/<hash>.sock` | Override path for the daemon Unix domain socket (falls back to `/tmp/kerchunk-<uid>/<hash>.sock`). |
 | `KERCHUNK_BASE_URL` | `http://localhost:8000/v1` | Fallback base URL for embed, rerank, and chat endpoints. |
 | `KERCHUNK_API_KEY` | `not-needed` | Fallback API key for all endpoints (supports `env:VAR_NAME`). |
 | `KERCHUNK_EMBED_URL` | `KERCHUNK_BASE_URL` | Embedding API base URL. |

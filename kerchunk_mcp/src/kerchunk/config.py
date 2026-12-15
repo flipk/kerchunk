@@ -10,13 +10,21 @@ This module defines:
 """
 
 from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Mapping
+import hashlib
 import os
+from pathlib import Path
+import sys
+import tempfile
+from typing import Any, Mapping
 try:
     import tomllib
 except ModuleNotFoundError:
     import tomli as tomllib
+
+
+# Conservative AF_UNIX sun_path byte limits (excluding trailing NUL):
+# 104 bytes on macOS/BSD (103 + NUL), 108 bytes on Linux (107 + NUL).
+_MAX_UNIX_SOCKET_PATH_BYTES = 103 if sys.platform == "darwin" else 107
 
 
 class ConfigError(ValueError):
@@ -218,6 +226,9 @@ class Config:
     ca_bundle: str | None = None
     profile: str = "home"
     config_path: Path | None = None
+    daemon_sock_path: Path = Path()
+    daemon_pid_path: Path = Path()
+    daemon_lock_path: Path = Path()
 
     @classmethod
     def from_env(
@@ -233,7 +244,7 @@ class Config:
         """Build a Config from env vars and kerchunk.toml, optionally preparing `.kerchunk/` storage.
 
         Precedence (highest to lowest):
-          1. Explicit arguments (`cwd`, `config_path`, `profile`)
+          1. Explicit arguments (`cwd`, `db_dir`, `config_path`, `profile`)
           2. Environment variables (`KERCHUNK_*`)
           3. `kerchunk.toml` (`[kerchunk]` and `[profiles.<profile>]`)
           4. Built-in defaults
@@ -241,10 +252,18 @@ class Config:
         environ = os.environ if env is None else env
         env_root = environ.get("KERCHUNK_ROOT_DIR", "").strip()
         root = (cwd or (Path(env_root) if env_root else Path.cwd())).resolve()
-        resolved_db_dir = db_dir.resolve() if db_dir is not None else (root / ".kerchunk")
+        env_db_dir = environ.get("KERCHUNK_DB_DIR", "").strip()
+        if db_dir is not None:
+            resolved_db_dir = db_dir.expanduser().resolve()
+        elif env_db_dir:
+            resolved_db_dir = Path(env_db_dir).expanduser().resolve()
+        else:
+            resolved_db_dir = root / ".kerchunk"
+        daemon_sock_path = _resolve_daemon_sock_path(resolved_db_dir, environ)
         if not read_only:
             resolved_db_dir.mkdir(parents=True, exist_ok=True)
             _ensure_git_exclude(root)
+            daemon_sock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         resolved_config_path = _discover_config_path(config_path, root, environ)
         toml_data: dict[str, Any] = _load_toml(resolved_config_path) if resolved_config_path else {}
@@ -395,7 +414,51 @@ class Config:
             ca_bundle=ca_bundle,
             profile=selected_profile,
             config_path=resolved_config_path,
+            daemon_sock_path=daemon_sock_path,
+            daemon_pid_path=resolved_db_dir / "daemon.pid",
+            daemon_lock_path=resolved_db_dir / "daemon.lock",
         )
+
+
+def _resolve_daemon_sock_path(resolved_db_dir: Path, environ: Mapping[str, str]) -> Path:
+    """Resolve a short, deterministic Unix domain socket path for `resolved_db_dir`.
+
+    Uses `KERCHUNK_SOCKET_PATH` if explicitly set. Otherwise hashes `resolved_db_dir`
+    into `$XDG_RUNTIME_DIR/kerchunk/<hash>.sock` (or `/tmp/kerchunk-<uid>/<hash>.sock`)
+    so deeply nested repositories never exceed the OS `AF_UNIX` path length limit.
+    """
+    explicit = environ.get("KERCHUNK_SOCKET_PATH", "").strip()
+    if explicit:
+        sock_path = Path(explicit).expanduser().resolve()
+        encoded_len = len(str(sock_path).encode("utf-8"))
+        if encoded_len > _MAX_UNIX_SOCKET_PATH_BYTES:
+            raise ConfigError(
+                f"KERCHUNK_SOCKET_PATH exceeds the OS AF_UNIX path length limit "
+                f"({encoded_len} > {_MAX_UNIX_SOCKET_PATH_BYTES} bytes): {sock_path}"
+            )
+        return sock_path
+
+    digest = hashlib.sha256(str(resolved_db_dir).encode("utf-8")).hexdigest()[:16]
+    sock_name = f"{digest}.sock"
+
+    xdg_runtime = environ.get("XDG_RUNTIME_DIR", "").strip()
+    if xdg_runtime:
+        xdg_base = Path(xdg_runtime).expanduser()
+        if xdg_base.is_dir():
+            candidate = (xdg_base / "kerchunk" / sock_name).resolve()
+            if len(str(candidate).encode("utf-8")) <= _MAX_UNIX_SOCKET_PATH_BYTES:
+                return candidate
+
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    tmp_root = Path("/tmp") if Path("/tmp").is_dir() else Path(tempfile.gettempdir())
+    candidate = (tmp_root / f"kerchunk-{uid}" / sock_name).resolve()
+    encoded_len = len(str(candidate).encode("utf-8"))
+    if encoded_len > _MAX_UNIX_SOCKET_PATH_BYTES:
+        raise ConfigError(
+            f"Resolved daemon socket path exceeds the OS AF_UNIX path length limit "
+            f"({encoded_len} > {_MAX_UNIX_SOCKET_PATH_BYTES} bytes): {candidate}"
+        )
+    return candidate
 
 
 def _ensure_git_exclude(root: Path) -> None:

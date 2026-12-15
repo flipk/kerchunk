@@ -23,10 +23,13 @@ This document tracks the code changes, packaging/documentation updates, and desi
 - **Normalize CRLF in Markdown chunking** (`kerchunk_mcp/src/kerchunk/doc_chunker.py:78-99`):
   - Decide whether to normalize `\r\n` to `\n` before prepending LF breadcrumb headers so chunks don't contain mixed line endings.
 
-### Process Lifecycle & Signals
-- **Verify Windows shutdown behavior (`stdin` EOF vs. signals)** (`kerchunk_mcp/src/kerchunk/server.py`, `opencode_mcp_process_management.md:59,108,154-156`):
-  - On Windows, `SIGTERM` is not delivered as a catchable POSIX signal (calling `TerminateProcess` bypasses Python `finally:` blocks), so clean teardown under OpenCode relies on `stdin` `EOF`.
-  - Optionally register `signal.SIGBREAK` (when present via `hasattr(signal, "SIGBREAK")`) alongside `signal.SIGTERM` for console break handling.
+### IPC, Unix Domain Sockets & Daemon Locking
+- **Unix domain sockets and `fcntl.flock` are POSIX-specific** (`kerchunk_mcp/src/kerchunk/config.py`, `daemon.py`, `ipc_client.py`):
+  - The background daemon binds a Unix domain socket (`$XDG_RUNTIME_DIR/kerchunk/<hash>.sock` or `/tmp/kerchunk-<uid>/<hash>.sock`, overridable via `KERCHUNK_SOCKET_PATH`) with `0o600` permissions and enforces single-instance exclusion via `fcntl.flock` on `.kerchunk/daemon.lock`.
+  - Standard Python on Windows lacks `socketserver.ThreadingUnixStreamServer` and `fcntl.flock`.
+  - To support Windows in the future, add a platform abstraction for:
+    1. Daemon IPC transport: Windows named pipes (`\\.\pipe\kerchunk-<hash>`) or a loopback TCP socket (`127.0.0.1` with a port + auth token file in `.kerchunk/`).
+    2. Single-instance locking: `msvcrt.locking` or a named Windows mutex (`CreateMutexW`) in place of `fcntl.flock`.
 
 ### Tests
 - **Make `ca_bundle` path assertion OS-agnostic** (`kerchunk_pdf2md/tests/test_config.py:61`):

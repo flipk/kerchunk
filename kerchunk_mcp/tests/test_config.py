@@ -143,3 +143,112 @@ def test_unknown_profile_raises(tmp_path: Path) -> None:
 
     with pytest.raises(ConfigError, match="Available profiles: home, work"):
         Config.from_env(cwd=tmp_path, read_only=True, config_path=cfg_file, profile="staging", env={})
+
+
+def test_daemon_socket_uses_xdg_runtime_dir_and_handles_deep_repo_paths(tmp_path: Path) -> None:
+    import tempfile
+
+    deep_repo = tmp_path / ("nested_directory_segment_" * 5) / "repo"
+    deep_repo.mkdir(parents=True)
+    cfg_file = deep_repo / "kerchunk.toml"
+    cfg_file.write_text("", encoding="utf-8")
+
+    # Use a short directory under /tmp so XDG_RUNTIME_DIR/kerchunk/<hash>.sock fits in AF_UNIX limit.
+    with tempfile.TemporaryDirectory(prefix="kc-xdg-", dir="/tmp") as xdg_str:
+        xdg_dir = Path(xdg_str)
+        cfg = Config.from_env(
+            cwd=deep_repo,
+            read_only=True,
+            config_path=cfg_file,
+            env={"XDG_RUNTIME_DIR": str(xdg_dir)},
+        )
+        assert cfg.daemon_sock_path.parent == (xdg_dir / "kerchunk").resolve()
+        assert cfg.daemon_sock_path.suffix == ".sock"
+        assert len(str(cfg.daemon_sock_path).encode("utf-8")) <= 107
+        assert cfg.daemon_pid_path == deep_repo.resolve() / ".kerchunk" / "daemon.pid"
+        assert cfg.daemon_lock_path == deep_repo.resolve() / ".kerchunk" / "daemon.lock"
+        # Read-only mode must not create .kerchunk/ or the socket directory.
+        assert not (deep_repo / ".kerchunk").exists()
+        assert not (xdg_dir / "kerchunk").exists()
+
+        # Deterministic across repeated calls for the same db_dir.
+        cfg2 = Config.from_env(
+            cwd=deep_repo,
+            read_only=True,
+            config_path=cfg_file,
+            env={"XDG_RUNTIME_DIR": str(xdg_dir)},
+        )
+        assert cfg2.daemon_sock_path == cfg.daemon_sock_path
+
+
+def test_daemon_socket_falls_back_to_tmp_when_xdg_unset_or_too_long(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text("", encoding="utf-8")
+
+    cfg_unset = Config.from_env(cwd=tmp_path, read_only=True, config_path=cfg_file, env={})
+    assert cfg_unset.daemon_sock_path.parent.name.startswith("kerchunk-")
+    assert len(str(cfg_unset.daemon_sock_path).encode("utf-8")) <= 107
+
+    long_xdg = tmp_path / ("x" * 100)
+    long_xdg.mkdir()
+    cfg_long = Config.from_env(
+        cwd=tmp_path,
+        read_only=True,
+        config_path=cfg_file,
+        env={"XDG_RUNTIME_DIR": str(long_xdg)},
+    )
+    assert cfg_long.daemon_sock_path.parent != (long_xdg / "kerchunk").resolve()
+    assert len(str(cfg_long.daemon_sock_path).encode("utf-8")) <= 107
+
+
+def test_explicit_socket_path_override_and_length_validation(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text("", encoding="utf-8")
+
+    custom_sock = Path("/tmp/kerchunk-test-custom.sock")
+    cfg = Config.from_env(
+        cwd=tmp_path,
+        read_only=True,
+        config_path=cfg_file,
+        env={"KERCHUNK_SOCKET_PATH": str(custom_sock)},
+    )
+    assert cfg.daemon_sock_path == custom_sock.resolve()
+
+    too_long_sock = tmp_path / ("a" * 120) / "daemon.sock"
+    with pytest.raises(ConfigError, match="AF_UNIX path length limit"):
+        Config.from_env(
+            cwd=tmp_path,
+            read_only=True,
+            config_path=cfg_file,
+            env={"KERCHUNK_SOCKET_PATH": str(too_long_sock)},
+        )
+
+
+def test_db_dir_env_and_explicit_precedence(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text("", encoding="utf-8")
+
+    env_db = tmp_path / "from_env"
+    arg_db = tmp_path / "from_arg"
+
+    cfg_env = Config.from_env(
+        cwd=tmp_path,
+        read_only=True,
+        config_path=cfg_file,
+        env={"KERCHUNK_DB_DIR": str(env_db)},
+    )
+    assert cfg_env.db_path == env_db.resolve() / "index.duckdb"
+    assert cfg_env.doc_db_path == env_db.resolve() / "docs.duckdb"
+    assert cfg_env.daemon_pid_path == env_db.resolve() / "daemon.pid"
+    assert cfg_env.daemon_lock_path == env_db.resolve() / "daemon.lock"
+
+    cfg_arg = Config.from_env(
+        cwd=tmp_path,
+        read_only=True,
+        db_dir=arg_db,
+        config_path=cfg_file,
+        env={"KERCHUNK_DB_DIR": str(env_db)},
+    )
+    assert cfg_arg.db_path == arg_db.resolve() / "index.duckdb"
+    assert cfg_arg.daemon_lock_path == arg_db.resolve() / "daemon.lock"
+    assert cfg_arg.daemon_sock_path != cfg_env.daemon_sock_path

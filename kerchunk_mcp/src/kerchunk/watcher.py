@@ -100,6 +100,13 @@ class RepoIndexer(FileSystemEventHandler):
         self._code_queue: queue.Queue[tuple[str, Path]] = queue.Queue()
         self._doc_queue: queue.Queue[tuple[str, Path]] = queue.Queue()
         self._stop_event = threading.Event()
+        # Coordinate synchronous `scan_once()` with background `_initial_scan()` and workers
+        # so foreground scans never race with background indexing or pruning.
+        self._scan_lock = threading.Lock()
+        self._code_op_lock = threading.Lock()
+        self._doc_op_lock = threading.Lock()
+        self._workers_resume = threading.Event()
+        self._workers_resume.set()
         self._observer = Observer()
         self._code_worker = threading.Thread(
             target=self._run_worker,
@@ -209,8 +216,10 @@ class RepoIndexer(FileSystemEventHandler):
     def stop(self) -> None:
         """Signal shutdown and wait briefly for observer and worker threads to exit."""
         self._stop_event.set()
-        self._observer.stop()
-        self._observer.join(timeout=2.0)
+        self._workers_resume.set()
+        if self._observer.is_alive():
+            self._observer.stop()
+            self._observer.join(timeout=2.0)
         if self._code_worker.is_alive():
             self._code_worker.join(timeout=5.0)
         if self._doc_worker.is_alive():
@@ -218,61 +227,76 @@ class RepoIndexer(FileSystemEventHandler):
 
     def _initial_scan(self) -> None:
         """Walk the repository, enqueue all indexable files, and prune stale DB entries."""
-        self._scan_start_s = time.perf_counter()
-        log.info("Starting initial scan of %s", self.cfg.root_dir)
-        seen_code_paths: set[str] = set()
-        seen_doc_paths: set[str] = set()
+        with self._scan_lock:
+            self._scan_start_s = time.perf_counter()
+            log.info("Starting initial scan of %s", self.cfg.root_dir)
+            seen_code_paths: set[str] = set()
+            seen_doc_paths: set[str] = set()
 
-        for dirpath, dirnames, filenames in os.walk(self.cfg.root_dir):
-            if self._stop_event.is_set():
-                return
-            current_dir = Path(dirpath)
-            # Prune ignored directories in-place so os.walk never descends into them.
-            dirnames[:] = [
-                d for d in dirnames if not self._is_ignored_dir(current_dir / d)
-            ]
-            for filename in filenames:
+            for dirpath, dirnames, filenames in os.walk(self.cfg.root_dir):
                 if self._stop_event.is_set():
                     return
-                path = current_dir / filename
-                kind = self._classify_path(path)
-                if kind is None:
-                    continue
-                rel = path.relative_to(self.cfg.root_dir).as_posix()
-                if kind == "code":
-                    seen_code_paths.add(rel)
-                    self._code_queue.put(("upsert", path))
-                elif kind == "doc":
-                    seen_doc_paths.add(rel)
-                    self._doc_queue.put(("upsert", path))
+                current_dir = Path(dirpath)
+                # Prune ignored directories in-place so os.walk never descends into them.
+                dirnames[:] = [
+                    d for d in dirnames if not self._is_ignored_dir(current_dir / d)
+                ]
+                for filename in filenames:
+                    if self._stop_event.is_set():
+                        return
+                    path = current_dir / filename
+                    kind = self._classify_path(path)
+                    if kind is None:
+                        continue
+                    rel = path.relative_to(self.cfg.root_dir).as_posix()
+                    if kind == "code":
+                        seen_code_paths.add(rel)
+                        self._code_queue.put(("upsert", path))
+                    elif kind == "doc":
+                        seen_doc_paths.add(rel)
+                        self._doc_queue.put(("upsert", path))
 
-        # Prune files deleted while kerchunk wasn't running by diffing DB keys against disk.
-        existing_code = self.store.list_indexed_files()
-        for stale in existing_code - seen_code_paths:
-            log.info("Pruning stale code file from index: %s", stale)
-            self.store.delete_file(stale)
+            # Prune files deleted while kerchunk wasn't running by diffing DB keys against disk.
+            existing_code = self.store.list_indexed_files()
+            for stale in existing_code - seen_code_paths:
+                log.info("Pruning stale code file from index: %s", stale)
+                self.store.delete_file(stale)
 
-        if self.doc_store is not None:
-            existing_docs = self.doc_store.list_indexed_files()
-            for stale in existing_docs - seen_doc_paths:
-                log.info("Pruning stale doc file from index: %s", stale)
-                self.doc_store.delete_file(stale)
-            # Push a sentinel after all initial items so the worker marks scan completion
-            # only once every queued doc has actually been indexed.
-            self._doc_queue.put(("scan_done", Path()))
+            if self.doc_store is not None:
+                existing_docs = self.doc_store.list_indexed_files()
+                for stale in existing_docs - seen_doc_paths:
+                    log.info("Pruning stale doc file from index: %s", stale)
+                    self.doc_store.delete_file(stale)
+                # Push a sentinel after all initial items so the worker marks scan completion
+                # only once every queued doc has actually been indexed.
+                self._doc_queue.put(("scan_done", Path()))
 
-        self._code_queue.put(("scan_done", Path()))
+            self._code_queue.put(("scan_done", Path()))
 
     def scan_once(
         self,
         progress_callback: Callable[[ScanProgress], None] | None = None,
     ) -> ScanSummary:
-        """Synchronously walk and index the repository without starting background threads.
+        """Synchronously walk and index the repository, coordinating with background workers.
 
         Prunes stale DB entries for deleted files, indexes all discovered code and
         documentation files (skipping unchanged files via SHA-256), and optionally
         invokes `progress_callback` after discovery and after each file is processed.
         """
+        with self._scan_lock:
+            # Pause background workers and wait for any in-flight file operation to finish
+            # so foreground scanning never races with background indexing or pruning.
+            self._workers_resume.clear()
+            with self._code_op_lock, self._doc_op_lock:
+                try:
+                    return self._scan_once_locked(progress_callback=progress_callback)
+                finally:
+                    self._workers_resume.set()
+
+    def _scan_once_locked(
+        self,
+        progress_callback: Callable[[ScanProgress], None] | None = None,
+    ) -> ScanSummary:
         t0 = time.perf_counter()
         log.info("Starting foreground scan of %s", self.cfg.root_dir)
 
@@ -514,16 +538,24 @@ class RepoIndexer(FileSystemEventHandler):
                 except queue.Empty:
                     break
 
+            op_lock = self._code_op_lock if kind == "code" else self._doc_op_lock
             for target_path, op in pending.items():
+                while not self._workers_resume.is_set():
+                    if self._stop_event.is_set():
+                        return
+                    self._workers_resume.wait(timeout=0.2)
                 if self._stop_event.is_set():
                     return
-                try:
-                    if kind == "code":
-                        self._process_code(op, target_path)
-                    else:
-                        self._process_doc(op, target_path)
-                except Exception:
-                    log.exception("Failed to %s %s (%s)", op, target_path, kind)
+                with op_lock:
+                    if self._stop_event.is_set():
+                        return
+                    try:
+                        if kind == "code":
+                            self._process_code(op, target_path)
+                        else:
+                            self._process_doc(op, target_path)
+                    except Exception:
+                        log.exception("Failed to %s %s (%s)", op, target_path, kind)
 
             # Set the completion event only *after* all coalesced items in this batch finish.
             if mark_scan_done:

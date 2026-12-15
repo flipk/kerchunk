@@ -178,21 +178,27 @@ def test_inference_client_usage_and_rerank_fallback(tmp_path: Path) -> None:
 def test_server_include_timing_toggle_and_stdout_safety(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    from unittest.mock import patch
+    from kerchunk.daemon import DaemonBackend
+
     def _run_search(include_timing: bool) -> tuple[str, dict]:
         cfg = _make_config(tmp_path / str(include_timing), include_timing=include_timing)
         cfg.root_dir.mkdir(parents=True, exist_ok=True)
-        mcp, store, doc_store, client, _indexer = create_server(cfg)
-        client.embed = MagicMock(return_value=[[0.1, 0.2, 0.3]])  # type: ignore[method-assign]
+        backend = DaemonBackend(cfg, start_indexer=False)
+        backend.client.embed = MagicMock(return_value=[[0.1, 0.2, 0.3]])  # type: ignore[method-assign]
         try:
-            search_tool = asyncio.run(mcp.get_tool("search_code"))
-            perf_tool = asyncio.run(mcp.get_tool("perf_stats"))
-            out = search_tool.fn(query="foo")
-            stats = perf_tool.fn(reset=False)
-            return out, stats
+            with patch(
+                "kerchunk.ipc_client.send_rpc",
+                side_effect=lambda _cfg, cmd, params=None, **kw: backend.dispatch(cmd, params or {}),
+            ):
+                mcp = create_server(cfg)
+                search_tool = asyncio.run(mcp.get_tool("search_code"))
+                perf_tool = asyncio.run(mcp.get_tool("perf_stats"))
+                out = search_tool.fn(query="foo")
+                stats = perf_tool.fn(reset=False)
+                return out, stats
         finally:
-            client.close()
-            store.close()
-            doc_store.close()
+            backend.stop()
 
     out_off, stats_off = _run_search(include_timing=False)
     out_on, _stats_on = _run_search(include_timing=True)

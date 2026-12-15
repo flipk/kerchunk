@@ -40,4 +40,10 @@ $pip install $args --no-build-isolation -e kerchunk_mcp
 $pip install $args --no-build-isolation -e kerchunk_pdf2md
 ```
 
-Once complete, the `kerchunk` CLI and Python environment are available under `./venv/bin/`.
+Once complete, the `kerchunk` (MCP server), `kerchunk-daemon`, `kerchunk-cli`, `pdf2md`, and `png2md` executables are available under `./venv/bin/`.
+
+If you pull updates that add or modify package entry points (such as `kerchunk-daemon`), refresh the editable installs offline with:
+
+```bash
+./venv/bin/pip install --no-index --find-links wheels --no-build-isolation --no-deps -e kerchunk_mcp
+```

@@ -1,35 +1,30 @@
-"""Command-line interface for querying and scanning a `.kerchunk/` database directly.
-
-Mirrors the MCP server tools (`search_code`, `search_docs`, `code_research`,
-`doc_research`, `index_status`) in read-only mode without starting a background
-watcher, and provides `scan` to populate or update the `.kerchunk/` databases
-from the command line with live progress reporting.
-"""
+"""Command-line interface for querying and scanning via the background kerchunk daemon IPC socket."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import logging
+import os
+import signal
 import sys
+import time
 from pathlib import Path
 from typing import Sequence
 
-import duckdb
-
-from .client import InferenceClient
 from .config import Config, ConfigError
-from .db import DocVectorStore, VectorStore
-from .query import format_code_hits, format_doc_hits, search_code_hits, search_doc_hits
-from .research import CodeResearcher, DocResearcher
-from .telemetry import TimingContext, format_timing_footer
-from .watcher import RepoIndexer, ScanProgress
+from .ipc_client import (
+    DaemonNotRunningError,
+    is_socket_alive,
+    send_rpc,
+    start_daemon_background,
+)
+from .telemetry import format_timing_footer
 
 log = logging.getLogger("kerchunk.cli")
 
 
 def _configure_logging(verbose: bool, log_file: Path | None = None) -> logging.FileHandler | None:
-    """Configure stderr logging and optional `.kerchunk/kerchunk.log` file logging."""
     stderr_level = logging.DEBUG if verbose else logging.WARNING
     stderr_handler = logging.StreamHandler(sys.stderr)
     stderr_handler.setLevel(stderr_level)
@@ -40,10 +35,16 @@ def _configure_logging(verbose: bool, log_file: Path | None = None) -> logging.F
     if log_file is not None and log_file.parent.is_dir():
         file_handler = logging.FileHandler(log_file, encoding="utf-8")
         file_handler.setLevel(logging.DEBUG if verbose else logging.INFO)
-        file_handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s"))
+        file_handler.setFormatter(
+            logging.Formatter("%(asctime)s %(levelname)s %(name)s: %(message)s")
+        )
         handlers.append(file_handler)
 
-    root_level = logging.DEBUG if verbose else (logging.INFO if file_handler is not None else logging.WARNING)
+    root_level = (
+        logging.DEBUG
+        if verbose
+        else (logging.INFO if file_handler is not None else logging.WARNING)
+    )
     logging.basicConfig(
         level=root_level,
         handlers=handlers,
@@ -55,36 +56,36 @@ def _configure_logging(verbose: bool, log_file: Path | None = None) -> logging.F
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="kerchunk-cli",
-        description="Semantic search and multi-hop research over a .kerchunk/ database.",
+        description="Semantic search and multi-hop research via the kerchunk daemon server.",
     )
     parser.add_argument(
         "--config",
         type=Path,
         default=None,
-        help="Path to kerchunk.toml (default: KERCHUNK_CONFIG, ./kerchunk.toml, or ~/.config/kerchunk/kerchunk.toml).",
+        help="Path to kerchunk.toml.",
     )
     parser.add_argument(
         "--profile",
         default=None,
-        help="Named profile from kerchunk.toml (default: KERCHUNK_PROFILE or default_profile).",
+        help="Named profile from kerchunk.toml.",
     )
     parser.add_argument(
         "--root",
         type=Path,
         default=None,
-        help="Repository root directory containing .kerchunk/ (default: KERCHUNK_ROOT_DIR or CWD).",
+        help="Repository root directory.",
     )
     parser.add_argument(
         "--db-dir",
         type=Path,
         default=None,
-        help="Explicit path to a .kerchunk/ directory (overrides --root for database lookup).",
+        help="Explicit path to a .kerchunk/ directory.",
     )
     parser.add_argument(
         "--json",
         dest="as_json",
         action="store_true",
-        help="Output structured JSON (supported by scan, search-code, search-docs, and status).",
+        help="Output structured JSON.",
     )
     parser.add_argument(
         "--timing",
@@ -101,92 +102,186 @@ def _build_parser() -> argparse.ArgumentParser:
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     # search-code
-    p_code = subparsers.add_parser(
-        "search-code",
-        help="Semantic + hybrid AST-aware code search.",
-    )
+    p_code = subparsers.add_parser("search-code", help="Semantic + hybrid AST-aware code search.")
     p_code.add_argument("query", help="Natural-language or symbol query.")
     p_code.add_argument("--limit", type=int, default=8, help="Maximum number of results (default: 8).")
-    p_code.add_argument("--language", default=None, help="Filter by language (e.g. python, rust).")
+    p_code.add_argument("--language", default=None, help="Filter by language.")
     p_code.add_argument("--path-prefix", default=None, help="Filter by relative file path prefix.")
 
     # search-docs
-    p_docs = subparsers.add_parser(
-        "search-docs",
-        help="Semantic + hybrid Markdown documentation search.",
-    )
+    p_docs = subparsers.add_parser("search-docs", help="Semantic + hybrid Markdown documentation search.")
     p_docs.add_argument("query", help="Natural-language or technical term query.")
     p_docs.add_argument("--limit", type=int, default=8, help="Maximum number of results (default: 8).")
     p_docs.add_argument("--path-prefix", default=None, help="Filter by relative file path prefix.")
     p_docs.add_argument("--section", default=None, help="Filter by Markdown section breadcrumb substring.")
 
     # code-research
-    p_code_res = subparsers.add_parser(
-        "code-research",
-        help="Multi-hop architectural code research (requires KERCHUNK_CHAT_MODEL).",
-    )
+    p_code_res = subparsers.add_parser("code-research", help="Multi-hop architectural code research.")
     p_code_res.add_argument("question", help="Architectural or cross-file question.")
     p_code_res.add_argument("--max-hops", type=int, default=2, help="Maximum retrieval hops (default: 2).")
     p_code_res.add_argument("--language", default=None, help="Filter by language.")
     p_code_res.add_argument("--path-prefix", default=None, help="Filter by relative file path prefix.")
 
     # doc-research
-    p_doc_res = subparsers.add_parser(
-        "doc-research",
-        help="Multi-hop technical documentation research (requires KERCHUNK_CHAT_MODEL).",
-    )
+    p_doc_res = subparsers.add_parser("doc-research", help="Multi-hop technical documentation research.")
     p_doc_res.add_argument("question", help="Complex documentation or specification question.")
     p_doc_res.add_argument("--max-hops", type=int, default=2, help="Maximum retrieval hops (default: 2).")
     p_doc_res.add_argument("--path-prefix", default=None, help="Filter by relative file path prefix.")
 
     # status
-    subparsers.add_parser(
-        "status",
-        help="Show indexed file/chunk counts and active model configuration.",
-    )
+    subparsers.add_parser("status", help="Show indexed file/chunk counts and active model configuration.")
 
     # scan
-    subparsers.add_parser(
+    p_scan = subparsers.add_parser(
         "scan",
         aliases=["index"],
-        help="Scan the repository and populate/update the .kerchunk/ databases with progress output.",
+        help="Scan the repository and populate/update databases.",
     )
+    p_scan.add_argument(
+        "--timeout",
+        type=float,
+        default=600.0,
+        help="RPC timeout in seconds for the scan operation (default: 600).",
+    )
+
+    # daemon
+    p_daemon = subparsers.add_parser("daemon", help="Manage background kerchunk daemon server.")
+    p_daemon_subs = p_daemon.add_subparsers(dest="daemon_command", required=True)
+    p_daemon_subs.add_parser("start", help="Start background daemon server if not already running.")
+    p_daemon_subs.add_parser("status", help="Show daemon status and PID.")
+    p_daemon_subs.add_parser("stop", help="Stop running background daemon server.")
 
     return parser
 
 
-def _format_duckdb_error(exc: duckdb.IOException, db_path: Path) -> str:
-    msg = str(exc)
-    if "lock" in msg.lower():
-        return (
-            f"Error: Could not open '{db_path}' because another process holds a DuckDB lock.\n"
-            "If a kerchunk MCP server is currently running for this repository, stop it first "
-            "before querying with kerchunk-cli."
-        )
-    return f"Error: Failed to open DuckDB database '{db_path}': {msg}"
+def _read_live_pid(pid_path: Path) -> int | None:
+    if not pid_path.exists():
+        return None
+    try:
+        pid = int(pid_path.read_text(encoding="utf-8").strip())
+        os.kill(pid, 0)
+        return pid
+    except (ValueError, OSError):
+        return None
 
 
-def _open_code_store(cfg: Config) -> VectorStore:
-    return VectorStore(cfg.db_path, read_only=True)
+def _wait_for_pid_exit(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.05)
+    return False
 
 
-def _open_doc_store(cfg: Config) -> DocVectorStore:
-    return DocVectorStore(cfg.doc_db_path, read_only=True)
+def _wait_for_socket_close(sock_path: Path, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if not is_socket_alive(sock_path):
+            return True
+        time.sleep(0.05)
+    return not is_socket_alive(sock_path)
+
+
+def _handle_daemon_command(cfg: Config, args: argparse.Namespace) -> int:
+    if args.daemon_command == "start":
+        if not is_socket_alive(cfg.daemon_sock_path):
+            start_daemon_background(cfg)
+        resp = send_rpc(cfg, "daemon_status", timeout=5.0, auto_start=False)
+        res = resp.get("result", {})
+        if args.as_json:
+            print(json.dumps({"running": True, **res}, indent=2))
+        else:
+            print(
+                f"Kerchunk daemon is running (PID {res.get('pid')}, socket {cfg.daemon_sock_path})."
+            )
+        return 0
+
+    if args.daemon_command == "status":
+        try:
+            resp = send_rpc(cfg, "daemon_status", timeout=5.0, auto_start=False)
+            res = resp.get("result", {})
+            if args.as_json:
+                print(json.dumps({"running": True, **res}, indent=2))
+            else:
+                print(
+                    f"Kerchunk daemon is running (PID {res.get('pid')}, "
+                    f"uptime {res.get('uptime_s', 0)}s):"
+                )
+                print(f"  Root: {res.get('root_dir')}")
+                print(f"  Indexed Files: {res.get('indexed_files')}")
+                print(f"  Total Chunks: {res.get('total_chunks')}")
+                print(f"  Socket: {res.get('socket_path', cfg.daemon_sock_path)}")
+            return 0
+        except DaemonNotRunningError:
+            live_pid = _read_live_pid(cfg.daemon_pid_path)
+            if args.as_json:
+                print(
+                    json.dumps(
+                        {
+                            "running": False,
+                            "pid": live_pid,
+                            "socket_path": str(cfg.daemon_sock_path),
+                        },
+                        indent=2,
+                    )
+                )
+            elif live_pid is not None:
+                print(
+                    f"Kerchunk daemon process (PID {live_pid}) is alive, "
+                    f"but socket {cfg.daemon_sock_path} is not responding."
+                )
+            else:
+                print("Kerchunk daemon is stopped.")
+            return 0
+
+    if args.daemon_command == "stop":
+        try:
+            send_rpc(cfg, "daemon_stop", timeout=5.0, auto_start=False)
+            _wait_for_socket_close(cfg.daemon_sock_path, timeout=5.0)
+            print("Kerchunk daemon stopped successfully.")
+            return 0
+        except DaemonNotRunningError:
+            live_pid = _read_live_pid(cfg.daemon_pid_path)
+            if live_pid is not None:
+                try:
+                    os.kill(live_pid, signal.SIGTERM)
+                    _wait_for_pid_exit(live_pid, timeout=5.0)
+                    print(f"Sent SIGTERM to daemon PID {live_pid}.")
+                except OSError as exc:
+                    print(f"Failed to stop daemon PID {live_pid}: {exc}", file=sys.stderr)
+                    return 1
+            else:
+                print("Kerchunk daemon is not running.")
+            cfg.daemon_sock_path.unlink(missing_ok=True)
+            cfg.daemon_pid_path.unlink(missing_ok=True)
+            return 0
+
+    return 1
+
+
+def _has_existing_index_or_daemon(cfg: Config) -> bool:
+    return (
+        is_socket_alive(cfg.daemon_sock_path)
+        or cfg.db_path.exists()
+        or cfg.doc_db_path.exists()
+    )
 
 
 def run_cli(argv: Sequence[str] | None = None) -> int:
-    """Execute the kerchunk CLI and return a process exit code."""
     parser = _build_parser()
     args = parser.parse_args(argv)
 
     _configure_logging(args.verbose)
 
-    is_write_command = args.command in {"scan", "index"}
-
     try:
         cfg = Config.from_env(
             cwd=args.root,
-            read_only=not is_write_command,
+            read_only=True,
             db_dir=args.db_dir,
             config_path=args.config,
             profile=args.profile,
@@ -198,292 +293,153 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
     file_handler = _configure_logging(args.verbose, cfg.log_file)
     include_timing = args.timing or cfg.include_timing
 
-    store: VectorStore | None = None
-    doc_store: DocVectorStore | None = None
-    client: InferenceClient | None = None
-    active_db_path: Path = cfg.db_path
-
     try:
-        log.info("Running kerchunk-cli %s for %s (profile=%s)", args.command, cfg.root_dir, cfg.profile)
+        log.info(
+            "Running kerchunk-cli %s for %s (profile=%s)",
+            args.command,
+            cfg.root_dir,
+            cfg.profile,
+        )
+
+        if args.command == "daemon":
+            return _handle_daemon_command(cfg, args)
 
         if args.command in {"code-research", "doc-research"} and not cfg.chat_model:
             print(
-                f"Error: '{args.command}' requires a chat model (configure [profiles.{cfg.profile}.chat] or KERCHUNK_CHAT_MODEL).",
+                f"Error: '{args.command}' requires a chat model "
+                f"(configure [profiles.{cfg.profile}.chat] or KERCHUNK_CHAT_MODEL).",
                 file=sys.stderr,
             )
             return 2
-        if args.command in {"scan", "index"}:
-            active_db_path = cfg.db_path
-            store = VectorStore(cfg.db_path, read_only=False)
-            active_db_path = cfg.doc_db_path
-            doc_store = DocVectorStore(cfg.doc_db_path, read_only=False)
-            client = InferenceClient(cfg)
-            indexer = RepoIndexer(cfg, store, client, doc_store=doc_store)
 
-            def _on_progress(progress: ScanProgress) -> None:
-                if progress.phase == "discovered":
-                    pruned = progress.pruned_code + progress.pruned_doc
-                    print(
-                        f"Discovered {progress.code_total} code files and "
-                        f"{progress.doc_total} doc files (pruned {pruned} stale)",
-                        flush=True,
-                    )
-                    return
-
-                width = len(str(progress.total)) if progress.total > 0 else 1
-                pct = (progress.current * 100) // progress.total if progress.total > 0 else 100
-                if progress.status == "indexed":
-                    noun = "chunk" if progress.chunks == 1 else "chunks"
-                    detail = f"({progress.chunks} {noun})"
-                elif progress.status == "skipped":
-                    detail = "(unchanged)"
-                else:
-                    detail = f"({progress.error or 'error'})"
+        if args.command in {"status", "search-code", "search-docs", "code-research", "doc-research"}:
+            if not _has_existing_index_or_daemon(cfg):
                 print(
-                    f"[{progress.current:>{width}}/{progress.total}] ({pct:3d}%) "
-                    f"[{progress.kind:<4}] {progress.status:<7} {progress.path} {detail}",
-                    flush=True,
-                )
-
-            if not args.as_json:
-                print(f"Scanning {cfg.root_dir} ...", flush=True)
-
-            summary = indexer.scan_once(
-                progress_callback=None if args.as_json else _on_progress
-            )
-            code_stats = store.stats()
-            doc_stats = doc_store.stats()
-
-            if args.as_json:
-                payload = {
-                    "root_dir": str(cfg.root_dir),
-                    "db_path": str(cfg.db_path),
-                    "doc_db_path": str(cfg.doc_db_path),
-                    "elapsed_s": round(summary.elapsed_s, 3),
-                    "code": {
-                        "total_files": summary.code_files_total,
-                        "indexed_files": summary.code_files_indexed,
-                        "skipped_files": summary.code_files_skipped,
-                        "pruned_files": summary.code_files_pruned,
-                        "errors": summary.code_errors,
-                        "chunks_indexed": summary.code_chunks_indexed,
-                        "db_files": code_stats["indexed_files"],
-                        "db_chunks": code_stats["total_chunks"],
-                    },
-                    "docs": {
-                        "total_files": summary.doc_files_total,
-                        "indexed_files": summary.doc_files_indexed,
-                        "skipped_files": summary.doc_files_skipped,
-                        "pruned_files": summary.doc_files_pruned,
-                        "errors": summary.doc_errors,
-                        "chunks_indexed": summary.doc_chunks_indexed,
-                        "db_files": doc_stats["indexed_files"],
-                        "db_chunks": doc_stats["total_chunks"],
-                    },
-                }
-                print(json.dumps(payload, indent=2))
-            else:
-                print(f"\nScan complete in {summary.elapsed_s:.2f}s:", flush=True)
-                print(
-                    f"  Code: {summary.code_files_total} files "
-                    f"({summary.code_files_indexed} indexed, {summary.code_files_skipped} unchanged, "
-                    f"{summary.code_files_pruned} pruned, {summary.code_errors} errors), "
-                    f"{code_stats['total_chunks']} total chunks",
-                    flush=True,
-                )
-                print(
-                    f"  Docs: {summary.doc_files_total} files "
-                    f"({summary.doc_files_indexed} indexed, {summary.doc_files_skipped} unchanged, "
-                    f"{summary.doc_files_pruned} pruned, {summary.doc_errors} errors), "
-                    f"{doc_stats['total_chunks']} total chunks",
-                    flush=True,
-                )
-
-            return 1 if (summary.code_errors + summary.doc_errors) > 0 else 0
-
-        if args.command == "status":
-            code_stats: dict[str, int] | None = None
-            doc_stats: dict[str, int] | None = None
-
-            if cfg.db_path.exists():
-                active_db_path = cfg.db_path
-                store = _open_code_store(cfg)
-                code_stats = store.stats()
-            if cfg.doc_db_path.exists():
-                active_db_path = cfg.doc_db_path
-                doc_store = _open_doc_store(cfg)
-                doc_stats = doc_store.stats()
-
-            if code_stats is None and doc_stats is None:
-                print(
-                    f"Error: No kerchunk databases found in '{cfg.db_path.parent}'.",
+                    f"Error: No kerchunk databases found in '{cfg.db_path.parent}' "
+                    "and no daemon is running. Run 'kerchunk-cli scan' or "
+                    "'kerchunk-cli daemon start' first.",
                     file=sys.stderr,
                 )
                 return 1
 
-            payload = {
-                "indexed_files": code_stats["indexed_files"] if code_stats else 0,
-                "total_chunks": code_stats["total_chunks"] if code_stats else 0,
-                "doc_files": doc_stats["indexed_files"] if doc_stats else 0,
-                "doc_chunks": doc_stats["total_chunks"] if doc_stats else 0,
-                "root_dir": str(cfg.root_dir),
-                "db_path": str(cfg.db_path),
-                "doc_db_path": str(cfg.doc_db_path),
-                "profile": cfg.profile,
-                "config_path": str(cfg.config_path) if cfg.config_path else None,
-                "embed_model": cfg.embed_model,
-                "rerank_model": cfg.rerank_model,
-                "chat_model": cfg.chat_model,
-            }
-            if args.as_json:
-                print(json.dumps(payload, indent=2))
+        if args.command in {"search-code", "search-docs", "code-research", "doc-research"}:
+            if args.command == "search-code":
+                params = {
+                    "query": args.query,
+                    "limit": args.limit,
+                    "language": args.language,
+                    "path_prefix": args.path_prefix,
+                }
+                rpc_cmd = "search_code"
+            elif args.command == "search-docs":
+                params = {
+                    "query": args.query,
+                    "limit": args.limit,
+                    "path_prefix": args.path_prefix,
+                    "section": args.section,
+                }
+                rpc_cmd = "search_docs"
+            elif args.command == "code-research":
+                params = {
+                    "question": args.question,
+                    "max_hops": args.max_hops,
+                    "language": args.language,
+                    "path_prefix": args.path_prefix,
+                }
+                rpc_cmd = "code_research"
             else:
-                print(f"Root dir:     {payload['root_dir']}")
-                print(f"Profile:      {payload['profile']}")
-                if payload["config_path"]:
-                    print(f"Config file:  {payload['config_path']}")
-                print(
-                    f"Code index:   {payload['indexed_files']} files, "
-                    f"{payload['total_chunks']} chunks ({payload['db_path']})"
-                )
-                print(
-                    f"Doc index:    {payload['doc_files']} files, "
-                    f"{payload['doc_chunks']} chunks ({payload['doc_db_path']})"
-                )
-                print(f"Embed model:  {payload['embed_model']}")
-                print(f"Rerank model: {payload['rerank_model'] or '(disabled)'}")
-                print(f"Chat model:   {payload['chat_model'] or '(disabled)'}")
-            return 0
+                params = {
+                    "question": args.question,
+                    "max_hops": args.max_hops,
+                    "path_prefix": args.path_prefix,
+                }
+                rpc_cmd = "doc_research"
 
-        if args.command == "search-code":
-            active_db_path = cfg.db_path
-            store = _open_code_store(cfg)
-            client = InferenceClient(cfg)
-            with TimingContext(
-                "search_code",
-                {"limit": args.limit, "rerank_enabled": bool(cfg.rerank_model)},
-            ) as tctx:
-                hits = search_code_hits(
-                    cfg,
-                    store,
-                    client,
-                    args.query,
-                    limit=args.limit,
-                    language=args.language,
-                    path_prefix=args.path_prefix,
-                )
-                if args.as_json:
-                    output = json.dumps(hits, indent=2)
-                elif not hits:
-                    stats = store.stats()
-                    output = (
-                        f"No matches found (indexed_files={stats['indexed_files']}, "
-                        f"total_chunks={stats['total_chunks']})."
-                    )
+            resp = send_rpc(cfg, rpc_cmd, params)
+            text_result = resp["result"]
+            timing = resp.get("timing")
+
+            if args.as_json:
+                if args.command in {"search-code", "search-docs"}:
+                    print(json.dumps(resp.get("hits", []), indent=2))
                 else:
-                    output = format_code_hits(hits)
-            if include_timing and not args.as_json:
-                output += format_timing_footer(tctx.summary())
-            print(output)
-            return 0
-
-        if args.command == "search-docs":
-            active_db_path = cfg.doc_db_path
-            doc_store = _open_doc_store(cfg)
-            client = InferenceClient(cfg)
-            with TimingContext(
-                "search_docs",
-                {"limit": args.limit, "rerank_enabled": bool(cfg.rerank_model)},
-            ) as tctx:
-                hits = search_doc_hits(
-                    cfg,
-                    doc_store,
-                    client,
-                    args.query,
-                    limit=args.limit,
-                    path_prefix=args.path_prefix,
-                    section=args.section,
-                )
-                if args.as_json:
-                    output = json.dumps(hits, indent=2)
-                elif not hits:
-                    stats = doc_store.stats()
-                    output = (
-                        f"No documentation matches found (doc_files={stats['indexed_files']}, "
-                        f"doc_chunks={stats['total_chunks']})."
-                    )
+                    print(json.dumps({"result": text_result, "timing": timing}, indent=2))
+            else:
+                if include_timing and timing:
+                    print(text_result + format_timing_footer(timing))
                 else:
-                    output = format_doc_hits(hits)
-            if include_timing and not args.as_json:
-                output += format_timing_footer(tctx.summary())
-            print(output)
+                    print(text_result)
             return 0
 
-        if args.command == "code-research":
-            active_db_path = cfg.db_path
-            store = _open_code_store(cfg)
-            client = InferenceClient(cfg)
-            researcher = CodeResearcher(cfg, store, client)
-            with TimingContext(
-                "code_research",
-                {"max_hops": args.max_hops, "rerank_enabled": bool(cfg.rerank_model)},
-            ) as tctx:
-                output = researcher.run(
-                    question=args.question,
-                    max_hops=args.max_hops,
-                    language=args.language,
-                    path_prefix=args.path_prefix,
+        if args.command == "status":
+            resp = send_rpc(cfg, "status")
+            stats = resp["result"]
+            if args.as_json:
+                print(json.dumps(stats, indent=2))
+            else:
+                print("Kerchunk Index Status:")
+                print(f"  Root Dir: {stats['root_dir']}")
+                if stats.get("profile"):
+                    print(f"  Profile: {stats['profile']}")
+                if stats.get("config_path"):
+                    print(f"  Config File: {stats['config_path']}")
+                print(f"  Indexed Files (Code): {stats['indexed_files']}")
+                print(f"  Total Chunks (Code): {stats['total_chunks']}")
+                print(f"  Indexed Files (Docs): {stats['doc_files']}")
+                print(f"  Total Chunks (Docs): {stats['doc_chunks']}")
+                print(f"  Initial Code Scan Complete: {stats['initial_scan_complete']}")
+                print(f"  Initial Doc Scan Complete: {stats['initial_doc_scan_complete']}")
+                print(f"  Embed Model: {stats['embed_model']}")
+                print(f"  Rerank Model: {stats['rerank_model'] or '(disabled)'}")
+                print(f"  Chat Model: {stats['chat_model'] or '(disabled)'}")
+            return 0
+
+        if args.command in {"scan", "index"}:
+            if not args.as_json:
+                print(f"Scanning {cfg.root_dir} via daemon ...", flush=True)
+            resp = send_rpc(cfg, "scan", timeout=args.timeout)
+            summary = resp["result"]
+            code = summary["code"]
+            docs = summary["docs"]
+            if args.as_json:
+                print(json.dumps(summary, indent=2))
+            else:
+                print(f"\nScan complete in {summary['elapsed_s']}s:", flush=True)
+                print(
+                    f"  Code: {code['total_files']} files "
+                    f"({code['indexed_files']} indexed, {code['skipped_files']} unchanged, "
+                    f"{code['pruned_files']} pruned, {code['errors']} errors), "
+                    f"{code['db_chunks']} total chunks",
+                    flush=True,
                 )
-            if include_timing:
-                output += format_timing_footer(tctx.summary())
-            print(output)
-            return 0
-
-        if args.command == "doc-research":
-            active_db_path = cfg.doc_db_path
-            doc_store = _open_doc_store(cfg)
-            client = InferenceClient(cfg)
-            researcher = DocResearcher(cfg, doc_store, client)
-            with TimingContext(
-                "doc_research",
-                {"max_hops": args.max_hops, "rerank_enabled": bool(cfg.rerank_model)},
-            ) as tctx:
-                output = researcher.run(
-                    question=args.question,
-                    max_hops=args.max_hops,
-                    path_prefix=args.path_prefix,
+                print(
+                    f"  Docs: {docs['total_files']} files "
+                    f"({docs['indexed_files']} indexed, {docs['skipped_files']} unchanged, "
+                    f"{docs['pruned_files']} pruned, {docs['errors']} errors), "
+                    f"{docs['db_chunks']} total chunks",
+                    flush=True,
                 )
-            if include_timing:
-                output += format_timing_footer(tctx.summary())
-            print(output)
-            return 0
+            return 1 if (code["errors"] + docs["errors"]) > 0 else 0
 
-        parser.error(f"Unknown command: {args.command}")
-        return 2
+        parser.print_help()
+        return 1
+
     except KeyboardInterrupt:
         print("\nInterrupted.", file=sys.stderr)
         return 130
-    except FileNotFoundError as exc:
+    except Exception as exc:
+        log.error("Error executing CLI command %s: %s", args.command, exc, exc_info=True)
         print(f"Error: {exc}", file=sys.stderr)
         return 1
-    except duckdb.IOException as exc:
-        print(_format_duckdb_error(exc, active_db_path), file=sys.stderr)
-        return 1
     finally:
-        if client is not None:
-            client.close()
-        if store is not None:
-            store.close()
-        if doc_store is not None:
-            doc_store.close()
         if file_handler is not None:
             logging.getLogger().removeHandler(file_handler)
             file_handler.close()
 
 
-def main() -> None:
-    sys.exit(run_cli())
+def main() -> int:
+    return run_cli()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
