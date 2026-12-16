@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import concurrent.futures
+import os
+import signal
 import time
 from pathlib import Path
 
@@ -17,8 +19,44 @@ from kerchunk.ipc_client import (
 )
 
 
+def _read_pid(path: Path) -> int | None:
+    try:
+        if path.is_file():
+            return int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _wait_pid_exit(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            waited_pid, _ = os.waitpid(pid, os.WNOHANG)
+            if waited_pid == pid:
+                return True
+        except ChildProcessError:
+            pass
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except OSError:
+            return False
+        time.sleep(0.05)
+    return False
+
+
 def _stop_daemon(cfg: Config) -> None:
+    pid = _read_pid(cfg.daemon_pid_path) or _read_pid(cfg.daemon_lock_path)
     if is_socket_alive(cfg.daemon_sock_path):
+        if pid is None:
+            try:
+                pid = send_rpc(cfg, "daemon_status", timeout=5.0, auto_start=False)["result"].get(
+                    "pid"
+                )
+            except Exception:
+                pass
         try:
             send_rpc(cfg, "daemon_stop", timeout=5.0, auto_start=False)
         except Exception:
@@ -26,6 +64,21 @@ def _stop_daemon(cfg: Config) -> None:
         deadline = time.monotonic() + 5.0
         while time.monotonic() < deadline and is_socket_alive(cfg.daemon_sock_path):
             time.sleep(0.05)
+
+    if pid is None:
+        pid = _read_pid(cfg.daemon_pid_path) or _read_pid(cfg.daemon_lock_path)
+
+    if pid is not None and not _wait_pid_exit(pid, timeout=5.0):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        if not _wait_pid_exit(pid, timeout=3.0):
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            _wait_pid_exit(pid, timeout=2.0)
 
 
 def test_auto_start_false_raises_without_spawning_daemon(tmp_path: Path) -> None:

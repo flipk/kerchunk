@@ -338,3 +338,206 @@ def test_cli_log_file_handler_cleaned_up(
     assert "Running kerchunk-cli status" in log_file.read_text(encoding="utf-8")
     # FileHandler must have been detached from the root logger in finally:.
     assert not any(isinstance(h, logging.FileHandler) for h in logging.getLogger().handlers)
+
+
+def _fake_scan_rpc_with_progress(events: list[dict], errors: int = 0):
+    def _dispatch(cfg, command, params=None, timeout=120.0, **kwargs):
+        assert command == "scan"
+        on_progress = kwargs.get("on_progress")
+        assert on_progress is not None
+        for event in events:
+            on_progress(event)
+        return {
+            "status": "success",
+            "result": {
+                "elapsed_s": 1.25,
+                "code": {
+                    "total_files": 2,
+                    "indexed_files": 1,
+                    "skipped_files": 1,
+                    "pruned_files": 0,
+                    "errors": 0,
+                    "chunks_indexed": 2,
+                    "db_files": 2,
+                    "db_chunks": 4,
+                },
+                "docs": {
+                    "total_files": 1,
+                    "indexed_files": 0 if errors else 1,
+                    "skipped_files": 0,
+                    "pruned_files": 0,
+                    "errors": errors,
+                    "chunks_indexed": 0 if errors else 1,
+                    "db_files": 0 if errors else 1,
+                    "db_chunks": 0 if errors else 1,
+                },
+            },
+        }
+
+    return _dispatch
+
+
+@pytest.mark.parametrize(
+    "argv_suffix",
+    [
+        ["-v", "scan"],
+        ["scan", "-v"],
+    ],
+)
+def test_scan_verbose_shows_per_file_messages(
+    tmp_path: Path,
+    argv_suffix: list[str],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    events = [
+        {
+            "phase": "discovered",
+            "total": 3,
+            "code_total": 2,
+            "doc_total": 1,
+            "pruned_code": 1,
+            "pruned_doc": 0,
+        },
+        {
+            "phase": "file",
+            "kind": "code",
+            "path": "src/app.py",
+            "status": "indexed",
+            "chunks": 2,
+            "current": 1,
+            "total": 3,
+        },
+        {
+            "phase": "file",
+            "kind": "code",
+            "path": "src/util.py",
+            "status": "skipped",
+            "chunks": 0,
+            "current": 2,
+            "total": 3,
+        },
+        {
+            "phase": "file",
+            "kind": "doc",
+            "path": "docs/bad.md",
+            "status": "error",
+            "chunks": 0,
+            "error": "boom",
+            "current": 3,
+            "total": 3,
+        },
+    ]
+    with patch("kerchunk.cli.send_rpc", side_effect=_fake_scan_rpc_with_progress(events, errors=1)):
+        rc = run_cli(["--root", str(tmp_path), *argv_suffix])
+
+    assert rc == 1
+    out = capsys.readouterr().out
+    assert "Found 3 files (2 code, 1 docs), pruned 1 stale" in out
+    assert "[1/3] indexed (code) src/app.py (2 chunks)" in out
+    assert "[2/3] skipped (code) src/util.py (unchanged)" in out
+    assert "[3/3] error (doc) docs/bad.md: boom" in out
+    assert "Scan complete in 1.25s" in out
+
+
+def test_scan_non_verbose_shows_progress_indicator_without_filenames(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    events = [
+        {"phase": "discovered", "total": 2, "code_total": 1, "doc_total": 1},
+        {
+            "phase": "file",
+            "kind": "code",
+            "path": "src/app.py",
+            "status": "indexed",
+            "chunks": 2,
+            "current": 1,
+            "total": 2,
+        },
+        {
+            "phase": "file",
+            "kind": "doc",
+            "path": "docs/manual.md",
+            "status": "indexed",
+            "chunks": 1,
+            "current": 2,
+            "total": 2,
+        },
+    ]
+    with patch("kerchunk.cli.send_rpc", side_effect=_fake_scan_rpc_with_progress(events)):
+        rc = run_cli(["--root", str(tmp_path), "scan"])
+
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert "Progress:  50% (1/2)" in out
+    assert "Progress: 100% (2/2)" in out
+    assert "src/app.py" not in out
+    assert "docs/manual.md" not in out
+    assert "Scan complete in 1.25s" in out
+
+
+def test_scan_progress_reporter_tty_renders_inplace_bar() -> None:
+    import io
+    from kerchunk.cli import _ScanProgressReporter
+
+    class _FakeTTY(io.StringIO):
+        def isatty(self) -> bool:
+            return True
+
+    buf = _FakeTTY()
+    reporter = _ScanProgressReporter(verbose=False, stream=buf, bar_width=10)
+    reporter.handle({"phase": "discovered", "total": 2, "code_total": 2, "doc_total": 0})
+    reporter.handle(
+        {
+            "phase": "file",
+            "kind": "code",
+            "path": "src/a.py",
+            "status": "indexed",
+            "chunks": 1,
+            "current": 1,
+            "total": 2,
+        }
+    )
+    reporter.handle(
+        {
+            "phase": "file",
+            "kind": "code",
+            "path": "src/b.py",
+            "status": "skipped",
+            "chunks": 0,
+            "current": 2,
+            "total": 2,
+        }
+    )
+    reporter.finish()
+
+    rendered = buf.getvalue()
+    assert "\r  [----------]   0% (0/2)" in rendered
+    assert "\r  [#####-----]  50% (1/2)" in rendered
+    assert "\r  [##########] 100% (2/2)" in rendered
+    assert rendered.endswith("\n")
+    assert "src/a.py" not in rendered
+
+
+def test_scan_json_keeps_streaming_enabled_and_prints_only_json(
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    events = [
+        {"phase": "discovered", "total": 1, "code_total": 1, "doc_total": 0},
+        {
+            "phase": "file",
+            "kind": "code",
+            "path": "src/app.py",
+            "status": "indexed",
+            "chunks": 1,
+            "current": 1,
+            "total": 1,
+        },
+    ]
+    with patch("kerchunk.cli.send_rpc", side_effect=_fake_scan_rpc_with_progress(events)):
+        rc = run_cli(["--root", str(tmp_path), "--json", "scan"])
+
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["elapsed_s"] == 1.25

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
 import argparse
 import json
 import logging
@@ -30,7 +31,7 @@ from .telemetry import (
     format_debug_spans,
     format_perf_log,
 )
-from .watcher import RepoIndexer
+from .watcher import RepoIndexer, ScanProgress
 
 log = logging.getLogger("kerchunk.daemon")
 
@@ -170,7 +171,12 @@ class DaemonBackend:
             log.debug("%s", format_debug_spans(summary))
         return summary
 
-    def dispatch(self, command: str, params: dict[str, Any]) -> dict[str, Any]:
+    def dispatch(
+        self,
+        command: str,
+        params: dict[str, Any],
+        progress_callback: Callable[[dict[str, Any]], None] | None = None,
+    ) -> dict[str, Any]:
         if command == "ping":
             return {"status": "success", "result": "pong"}
 
@@ -324,7 +330,13 @@ class DaemonBackend:
             return {"status": "success", "result": text, "timing": summary}
 
         if command == "scan":
-            summary = self.indexer.scan_once(progress_callback=None)
+            def _on_scan_progress(progress: ScanProgress) -> None:
+                if progress_callback is not None:
+                    progress_callback(asdict(progress))
+
+            summary = self.indexer.scan_once(
+                progress_callback=_on_scan_progress if progress_callback is not None else None
+            )
             code_stats = self.store.stats()
             doc_stats = self.doc_store.stats()
             return {
@@ -382,6 +394,8 @@ class KerchunkRequestHandler(socketserver.BaseRequestHandler):
     server: ThreadingUnixServer  # type: ignore[assignment]
 
     def handle(self) -> None:
+        stream = False
+        stream_broken = False
         try:
             chunks: list[bytes] = []
             total = 0
@@ -408,15 +422,40 @@ class KerchunkRequestHandler(socketserver.BaseRequestHandler):
             if not isinstance(params, dict):
                 raise ValueError("Request 'params' must be a JSON object")
 
-            resp = self.server.backend.dispatch(cmd, params)
-            self.request.sendall(json.dumps(resp).encode("utf-8"))
+            stream = bool(params.get("stream", False))
+
+            def _send_progress(progress_data: dict[str, Any]) -> None:
+                nonlocal stream_broken
+                if stream_broken:
+                    return
+                frame = (
+                    json.dumps({"status": "progress", "progress": progress_data}) + "\n"
+                ).encode("utf-8")
+                try:
+                    self.request.sendall(frame)
+                except OSError:
+                    stream_broken = True
+
+            resp = self.server.backend.dispatch(
+                cmd,
+                params,
+                progress_callback=_send_progress if stream else None,
+            )
+            if not stream_broken:
+                payload = json.dumps(resp) + ("\n" if stream else "")
+                try:
+                    self.request.sendall(payload.encode("utf-8"))
+                except OSError:
+                    pass
         except Exception as exc:
             log.error("Error handling daemon request: %s", exc, exc_info=True)
-            err_resp = {"status": "error", "error": str(exc)}
-            try:
-                self.request.sendall(json.dumps(err_resp).encode("utf-8"))
-            except Exception:
-                pass
+            if not stream_broken:
+                err_resp = {"status": "error", "error": str(exc)}
+                try:
+                    payload = json.dumps(err_resp) + ("\n" if stream else "")
+                    self.request.sendall(payload.encode("utf-8"))
+                except Exception:
+                    pass
 
 
 def _bind_unix_server(sock_path: Path, backend: DaemonBackend) -> ThreadingUnixServer:

@@ -14,7 +14,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import Config
 
@@ -122,8 +122,16 @@ def send_rpc(
     *,
     auto_start: bool = True,
     startup_timeout: float = 20.0,
+    on_progress: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """Send an RPC request to the daemon, optionally starting it on-demand."""
+    """Send an RPC request to the daemon, optionally starting it on-demand.
+
+    When `on_progress` is provided, requests newline-delimited JSON (NDJSON)
+    streaming from the daemon, invoking `on_progress(progress_dict)` for each
+    progress frame. Receiving progress frames keeps the socket active so
+    `timeout` acts as an inactivity timeout between updates rather than a hard
+    cap on total command duration.
+    """
     if not is_socket_alive(cfg.daemon_sock_path):
         if not auto_start:
             raise DaemonNotRunningError(
@@ -131,7 +139,10 @@ def send_rpc(
             )
         start_daemon_background(cfg, timeout=startup_timeout)
 
-    payload = json.dumps({"command": command, "params": params or {}}).encode("utf-8")
+    req_params = dict(params or {})
+    if on_progress is not None:
+        req_params["stream"] = True
+    payload = json.dumps({"command": command, "params": req_params}).encode("utf-8")
 
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
@@ -140,18 +151,50 @@ def send_rpc(
             s.sendall(payload)
             s.shutdown(socket.SHUT_WR)
 
-            chunks: list[bytes] = []
-            while True:
-                chunk = s.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
+            if on_progress is not None:
+                buf = b""
+                resp: dict[str, Any] | None = None
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    buf += chunk
+                    while b"\n" in buf:
+                        line, buf = buf.split(b"\n", 1)
+                        line_str = line.decode("utf-8").strip()
+                        if not line_str:
+                            continue
+                        msg = json.loads(line_str)
+                        if msg.get("status") == "progress":
+                            on_progress(msg.get("progress", {}))
+                        else:
+                            resp = msg
+                            break
+                    if resp is not None:
+                        break
 
-        raw_resp = b"".join(chunks).decode("utf-8")
-        if not raw_resp:
-            raise RuntimeError("Empty response received from daemon")
+                if resp is None and buf.strip():
+                    msg = json.loads(buf.decode("utf-8").strip())
+                    if msg.get("status") == "progress":
+                        on_progress(msg.get("progress", {}))
+                    else:
+                        resp = msg
 
-        resp = json.loads(raw_resp)
+                if resp is None:
+                    raise RuntimeError("Empty response received from daemon")
+            else:
+                chunks: list[bytes] = []
+                while True:
+                    chunk = s.recv(65536)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+
+                raw_resp = b"".join(chunks).decode("utf-8")
+                if not raw_resp:
+                    raise RuntimeError("Empty response received from daemon")
+                resp = json.loads(raw_resp)
+
         if resp.get("status") == "error":
             raise RuntimeError(resp.get("error", "Unknown daemon error"))
         return resp

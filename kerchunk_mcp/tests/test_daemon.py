@@ -178,6 +178,82 @@ def test_daemon_handles_fragmented_stream_request(running_inprocess_daemon) -> N
     assert resp == {"status": "success", "result": "pong"}
 
 
+def test_daemon_scan_streams_progress_events(running_inprocess_daemon) -> None:
+    """Verify scan with on_progress streams discovered and per-file progress frames."""
+    cfg, _backend, _server = running_inprocess_daemon
+    events: list[dict] = []
+
+    resp = send_rpc(cfg, "scan", auto_start=False, on_progress=events.append)
+    assert resp["status"] == "success"
+    assert resp["result"]["code"]["indexed_files"] == 1
+    assert resp["result"]["docs"]["indexed_files"] == 1
+
+    assert len(events) == 3
+    assert events[0]["phase"] == "discovered"
+    assert events[0]["total"] == 2
+    assert events[0]["code_total"] == 1
+    assert events[0]["doc_total"] == 1
+
+    file_events = events[1:]
+    assert [e["phase"] for e in file_events] == ["file", "file"]
+    assert [e["current"] for e in file_events] == [1, 2]
+    assert [e["total"] for e in file_events] == [2, 2]
+    assert {e["path"] for e in file_events} == {"src/app.py", "docs/manual.md"}
+    assert all(e["status"] == "indexed" and e["chunks"] >= 1 for e in file_events)
+
+    # A second scan should report skipped for unchanged files.
+    events2: list[dict] = []
+    resp2 = send_rpc(cfg, "scan", auto_start=False, on_progress=events2.append)
+    assert resp2["status"] == "success"
+    assert all(e["status"] == "skipped" for e in events2[1:])
+
+
+def test_daemon_scan_streaming_prevents_inactivity_timeout(
+    tmp_path: Path,
+) -> None:
+    """Progress frames keep the socket alive even when total scan time exceeds timeout."""
+    cfg_file = tmp_path / "kerchunk.toml"
+    cfg_file.write_text("", encoding="utf-8")
+    repo_dir = tmp_path / "repo"
+    (repo_dir / "src").mkdir(parents=True)
+    for idx in range(4):
+        (repo_dir / "src" / f"mod_{idx}.py").write_text(
+            f"def fn_{idx}() -> int:\n    return {idx}\n",
+            encoding="utf-8",
+        )
+
+    class _SlowEmbedClient(_FakeInferenceClient):
+        def embed(self, texts: list[str]) -> list[list[float]]:
+            time.sleep(0.15)
+            return super().embed(texts)
+
+    cfg = Config.from_env(cwd=repo_dir, config_path=cfg_file, env={})
+    shutdown_event = threading.Event()
+    with patch("kerchunk.daemon.InferenceClient", _SlowEmbedClient):
+        backend = DaemonBackend(cfg, start_indexer=False)
+
+    server = _bind_unix_server(cfg.daemon_sock_path, backend)
+    serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    serve_thread.start()
+    try:
+        events: list[dict] = []
+        t0 = time.monotonic()
+        # Total scan takes >= 0.60s (4 files * 0.15s), which exceeds the 0.35s per-read timeout.
+        resp = send_rpc(cfg, "scan", timeout=0.35, auto_start=False, on_progress=events.append)
+        elapsed = time.monotonic() - t0
+        assert elapsed >= 0.55
+        assert resp["status"] == "success"
+        assert resp["result"]["code"]["indexed_files"] == 4
+        assert len(events) == 5  # 1 discovered + 4 files
+    finally:
+        shutdown_event.set()
+        server.shutdown()
+        serve_thread.join(timeout=5.0)
+        server.server_close()
+        backend.stop()
+        cfg.daemon_sock_path.unlink(missing_ok=True)
+
+
 def test_daemon_flock_prevents_second_instance_and_sigterm_cleans_up(tmp_path: Path) -> None:
     """A real daemon subprocess holds flock, blocks a second daemon, and cleans up on SIGTERM."""
     (tmp_path / "kerchunk.toml").write_text("", encoding="utf-8")

@@ -10,7 +10,7 @@ import signal
 import sys
 import time
 from pathlib import Path
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 from .config import Config, ConfigError
 from .ipc_client import (
@@ -141,7 +141,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--timeout",
         type=float,
         default=600.0,
-        help="RPC timeout in seconds for the scan operation (default: 600).",
+        help="Inactivity timeout in seconds between daemon progress updates (default: 600).",
+    )
+    p_scan.add_argument(
+        "-v",
+        "--verbose",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help="Show per-file scan status messages and debug logging.",
     )
 
     # daemon
@@ -272,6 +279,114 @@ def _has_existing_index_or_daemon(cfg: Config) -> bool:
     )
 
 
+class _ScanProgressReporter:
+    """Render streaming scan progress either as per-file lines (-v) or a progress indicator."""
+
+    def __init__(
+        self,
+        *,
+        verbose: bool,
+        stream: Any = None,
+        bar_width: int = 24,
+    ) -> None:
+        self._verbose = verbose
+        self._stream = stream if stream is not None else sys.stdout
+        self._is_tty = bool(getattr(self._stream, "isatty", lambda: False)())
+        self._bar_width = bar_width
+        self._last_line_len = 0
+        self._has_active_bar = False
+        self._last_non_tty_bucket = 0
+        self._last_non_tty_time = time.monotonic()
+
+    def handle(self, progress: dict[str, Any]) -> None:
+        phase = progress.get("phase")
+        if self._verbose:
+            if phase == "discovered":
+                total = int(progress.get("total", 0))
+                code_total = int(progress.get("code_total", 0))
+                doc_total = int(progress.get("doc_total", 0))
+                pruned = int(progress.get("pruned_code", 0)) + int(progress.get("pruned_doc", 0))
+                pruned_note = f", pruned {pruned} stale" if pruned > 0 else ""
+                print(
+                    f"Found {total} files ({code_total} code, {doc_total} docs){pruned_note}",
+                    file=self._stream,
+                    flush=True,
+                )
+            elif phase == "file":
+                current = int(progress.get("current", 0))
+                total = int(progress.get("total", 0))
+                kind = progress.get("kind") or "file"
+                path = progress.get("path") or ""
+                status = progress.get("status") or "unknown"
+                chunks = int(progress.get("chunks", 0))
+                error = progress.get("error")
+                if status == "indexed":
+                    unit = "chunk" if chunks == 1 else "chunks"
+                    detail = f" ({chunks} {unit})"
+                elif status == "skipped":
+                    detail = " (unchanged)"
+                elif status == "error":
+                    detail = f": {error}" if error else ""
+                else:
+                    detail = ""
+                print(
+                    f"[{current}/{total}] {status} ({kind}) {path}{detail}",
+                    file=self._stream,
+                    flush=True,
+                )
+            return
+
+        if phase == "discovered":
+            total = int(progress.get("total", 0))
+            if total > 0 and self._is_tty:
+                self._render_tty_bar(0, total)
+        elif phase == "file":
+            current = int(progress.get("current", 0))
+            total = int(progress.get("total", 0))
+            if total <= 0:
+                return
+            if self._is_tty:
+                self._render_tty_bar(current, total)
+            else:
+                self._render_non_tty_progress(current, total)
+
+    def _render_tty_bar(self, current: int, total: int) -> None:
+        ratio = min(max(current / total, 0.0), 1.0)
+        pct = int(ratio * 100)
+        filled = int(round(ratio * self._bar_width))
+        bar = "#" * filled + "-" * (self._bar_width - filled)
+        line = f"  [{bar}] {pct:3d}% ({current}/{total})"
+        pad = " " * max(0, self._last_line_len - len(line))
+        self._stream.write(f"\r{line}{pad}")
+        self._stream.flush()
+        self._last_line_len = len(line)
+        self._has_active_bar = True
+
+    def _render_non_tty_progress(self, current: int, total: int) -> None:
+        pct = int(min(max(current / total, 0.0), 1.0) * 100)
+        now = time.monotonic()
+        bucket = pct // 10
+        should_emit = (
+            current == total
+            or bucket > self._last_non_tty_bucket
+            or (now - self._last_non_tty_time) >= 5.0
+        )
+        if should_emit:
+            print(
+                f"  Progress: {pct:3d}% ({current}/{total})",
+                file=self._stream,
+                flush=True,
+            )
+            self._last_non_tty_bucket = bucket
+            self._last_non_tty_time = now
+
+    def finish(self) -> None:
+        if self._has_active_bar:
+            self._stream.write("\n")
+            self._stream.flush()
+            self._has_active_bar = False
+
+
 def run_cli(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args(argv)
@@ -395,9 +510,18 @@ def run_cli(argv: Sequence[str] | None = None) -> int:
             return 0
 
         if args.command in {"scan", "index"}:
-            if not args.as_json:
+            reporter: _ScanProgressReporter | None = None
+            if args.as_json:
+                on_progress: Callable[[dict[str, Any]], None] = lambda _p: None
+            else:
                 print(f"Scanning {cfg.root_dir} via daemon ...", flush=True)
-            resp = send_rpc(cfg, "scan", timeout=args.timeout)
+                reporter = _ScanProgressReporter(verbose=args.verbose)
+                on_progress = reporter.handle
+            try:
+                resp = send_rpc(cfg, "scan", timeout=args.timeout, on_progress=on_progress)
+            finally:
+                if reporter is not None:
+                    reporter.finish()
             summary = resp["result"]
             code = summary["code"]
             docs = summary["docs"]
