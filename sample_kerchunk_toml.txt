@@ -27,22 +27,26 @@ ignore_patterns = []
 verify_ssl = true
 
 [profiles.home.embed]
+# note kerchunk adds '/embeddings' to the base url.
 base_url = "http://localhost:11434/v1"
 model = "qwen3-embedding:0.6b"
 api_key = "not-needed"
 
 [profiles.home.rerank]
+# note kerchunk adds '/rerank to the base url.
 base_url = "http://127.0.0.1:8012/v1"
 model = "qwen3-reranker-4b"
 api_key = "not-needed"
 
 [profiles.home.chat]
+# note kerchunk adds '/chat/completions' to the base url.
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "gemini-3.5-flash"
 api_key = "env:GEMINI_API_KEY"
 
 [profiles.home.vlm-gemini]
 api_format = "gemini"
+# note gemini api format adds '/chat/completions' to the base url
 base_url = "https://generativelanguage.googleapis.com/v1beta/openai"
 model = "gemini-4-carbon"
 api_key = "env:GEMINI_API_KEY"
@@ -58,6 +62,7 @@ unload_after_ollama = false
 
 [profiles.home.vlm]
 # Native Ollama /api/chat (honors options.repeat_penalty, repeat_last_n, think)
+# note ollama format adds '/api/chat to the base url
 api_format = "ollama"
 base_url = "http://localhost:11434/v1"
 
@@ -119,11 +124,11 @@ max_retries = 1
 # so keep this far enough under 32768 to allow room for the
 # image and prompt.
 max_tokens = 22000
-temperature = 0.45
-frequency_penalty = 0.2
-presence_penalty = 0.2
+temperature = 0.1
+frequency_penalty = 0.0
+presence_penalty = 0.0
 # vLLM/LiteLLM specific anti-repetition; omit for Ollama
-repetition_penalty = 1.10
+repetition_penalty = 1.0
 # false sends chat_template_kwargs enable_thinking=false;
 # true uses server/model default
 thinking = false
